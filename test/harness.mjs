@@ -628,7 +628,7 @@ await t("T17 gate dependency is ^0.29.0, the installed gate satisfies it + 0.29.
   const range = selfPkg.dependencies?.["twzrd-x402-gate"];
   assert(range === "^0.29.0", `gate dependency range ${range}`);
   // ^0.29.0 on a 0.x version is >=0.29.0 <0.30.0. A gate below 0.29.0 lacks refusals the
-  // README 0.6.0 section lists (T27e to T27i).
+  // README 0.6.0 section lists (T27e to T27j).
   const patch = /^0\.29\.(\d+)$/.exec(gatePkg.version);
   assert(patch !== null, `installed gate ${gatePkg.version} is outside ^0.29.0`);
   assert(GATE_CLIENT_VERSION === gatePkg.version, `CLIENT_VERSION ${GATE_CLIENT_VERSION} vs installed ${gatePkg.version}`);
@@ -1094,6 +1094,16 @@ for (const [label, cardFields, reason] of [
   });
 }
 
+await t("T27i maximum_recommended_spend_usdc 1e-7 (not a 6-decimal amount) → refused with the plugin's error and record", async () => {
+  const counter = { intel: 0 };
+  const { err } = await runGated(header402([offer(CLEAN_PAYTO, { amount: "10000" })]), counter, {
+    fetch: makeCapIntel(counter, { maximum_recommended_spend_usdc: 1e-7 }),
+  });
+  assert(err instanceof TwzrdPaymentBlockedError, `expected TwzrdPaymentBlockedError, got ${err}`);
+  assert(err.message.includes("bad decimal amount"), `reason: ${err.message}`);
+  assert(String(getLastRefuse()?.twzrd_reason ?? "").includes("bad decimal amount"), "refuse record set");
+});
+
 // ---- gate 0.20.0: the operator halt files stop the 402 wrap too ----
 for (const [label, file, body, reason] of [
   [".kill present", ".kill", () => "", "twzrd_kill_switch"],
@@ -1114,6 +1124,58 @@ for (const [label, file, body, reason] of [
         const { err } = await runGated(header402([offer(CLEAN_PAYTO)]), counter, { failMode: "open" });
         assert(err instanceof TwzrdPaymentBlockedError, `expected block, got ${err}`);
         assert(err.message.includes(reason), `reason: ${err.message}`);
+        assert(counter.intel === 0, `intel must not be called, got ${counter.intel}`);
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+// ---- 0.6.0: the halt files also refuse a 402 nobody can read (the gate's own wrapper does) ----
+/** A 402 with no PAYMENT-REQUIRED header and a body that is not a JSON object. */
+const unreadable402 = (body) => async () =>
+  new Response(body, { status: 402, headers: { "content-type": "text/plain" } });
+
+await t("T27j no halt file: a 402 with no header and no JSON body is handed back, intel not asked", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "twzrd-preflight-halt-"));
+  try {
+    await withEnv("TWZRD_STATE_DIR", dir, async () => {
+      for (const body of ["payment required", "null"]) {
+        const counter = { intel: 0, preflightSellers: [] };
+        const { resp, err } = await runGated(unreadable402(body), counter);
+        assert(err === null, `body ${body}: must pass, got ${err?.message}`);
+        assert(resp?.status === 402, `body ${body}: 402 handed back, got ${resp?.status}`);
+        assert(counter.intel === 0, `intel must not be called, got ${counter.intel}`);
+      }
+    });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+for (const [label, file, fileBody, reason, body] of [
+  [".kill present, text body", ".kill", () => "", "twzrd_kill_switch", "payment required"],
+  [".kill present, JSON null body", ".kill", () => "", "twzrd_kill_switch", "null"],
+  [
+    ".pause in force, text body",
+    ".pause",
+    () => JSON.stringify({ schema: "twzrd.pause_sentinel.v1", until_unix_ms: Date.now() + 600_000, reason: "harness" }),
+    "twzrd_payment_paused",
+    "payment required",
+  ],
+  [".pause unreadable, text body", ".pause", () => "not json", "twzrd_pause_corrupt", "payment required"],
+]) {
+  await t(`T27j ${label}: a 402 nobody can read → ${reason}, before intel`, async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "twzrd-preflight-halt-"));
+    try {
+      await writeFile(path.join(dir, file), fileBody());
+      await withEnv("TWZRD_STATE_DIR", dir, async () => {
+        const counter = { intel: 0, preflightSellers: [] };
+        const { err } = await runGated(unreadable402(body), counter, { failMode: "open" });
+        assert(err instanceof TwzrdPaymentBlockedError, `expected block, got ${err}`);
+        assert(err.message.includes(reason), `reason: ${err.message}`);
+        assert(String(getLastRefuse()?.twzrd_reason ?? "").includes(reason), "refuse record set");
         assert(counter.intel === 0, `intel must not be called, got ${counter.intel}`);
       });
     } finally {

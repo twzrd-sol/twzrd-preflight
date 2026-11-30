@@ -6,10 +6,11 @@
 > surface is the gate itself (`twzrd-x402-gate` in `twzrd-sol/twzrd-trust`). The plugin was
 > frozen on 2026-10-23 after a 90-day usage review: every call it made to intel fell on its own
 > release and test days, with no external host running it. 0.6.0 moves the gate dependency to
-> `^0.29.0` (see [0.6.0](#060)); 0.5.1 had moved it to `^0.20.2`. The 402 wrap is the gate's
-> own wrapper with its defaults. The hook copies the gate's readiness and wash rules, with the
-> differences listed under [Gate rules](#gate-rules), and agrees with the gate on all 17 shared
-> guard vectors.
+> `^0.29.0` (see [0.6.0](#060)); 0.5.1 had moved it to `^0.20.2`. The 402 wrap runs the steps
+> of the gate's own wrapper (a copy: some of the gate's readers are not exports), with this
+> plugin's defaults: fail-closed and `refuseWashFlagged` on. The hook copies the gate's
+> readiness and wash rules, with the differences listed under [Gate rules](#gate-rules), and
+> agrees with the gate on all 17 shared guard vectors.
 
 OpenClaw plugin **0.6.0**: install = intercept. Depends on **`twzrd-x402-gate@^0.29.0`**
 (0.29.0 or a later 0.29.x patch).
@@ -38,8 +39,10 @@ before intel is asked unless noted:
 - `intel_recommended_cap_exceeded`: a USDC offer whose amount is above the card's
   `maximum_recommended_spend_usdc`, even when intel's decision is `allow` (gate 0.28.0, in the offer
   loop of the gate's own wrapper). Decided after preflight, compared in exact base units. An amount
-  above `recommended_cap_usdc` was already refused by the approval itself
-  (`twzrd_over_recommended_cap_<price>_gt_<cap>`) and still is. The gate does this in
+  above `recommended_cap_usdc` was already refused by the approval itself (on a scored card
+  `twzrd_over_recommended_cap_<price>_gt_<cap>`, for an unevaluated seller a `twzrd_unevaluated_*`
+  reason) and still is. A cap that is not a 6-decimal amount (`1e-7`) refuses the offer too, as in
+  the gate. The gate does this in
   `firstRefusedOffer`, which is not a package export, so the wrap runs the same check with the
   gate's `isUsdcRequirement` and `toMicroUsd`.
 - `network_malformed` now also covers an `eip155:` id whose chain reference is not a plain
@@ -57,8 +60,14 @@ before intel is asked unless noted:
     `failMode: "open"` keeps the allow.
 
 Tests T27e to T27i cover each item. Each gate refusal test fails when the plugin runs on gate
-0.20.2, the header tests fail on the 0.5.1 decoder, and the cap tests fail without the wrap's cap
-check. A well-formed offer on a scored network
+0.20.2, the header tests fail on the 0.5.1 decoder, and the two `intel_recommended_cap_exceeded`
+cases fail without the wrap's cap check.
+
+One gap 0.5.1 had is closed: while `.kill` is present or `.pause` is in force, a 402 with no
+`PAYMENT-REQUIRED` header and no JSON body is now refused (`twzrd_kill_switch`,
+`twzrd_payment_paused`, `twzrd_pause_corrupt`), as the gate's own wrapper refuses it in 0.20.2 and
+0.29.0. It was handed back. With no halt file it is still handed back: the x402 payer cannot pay
+it, and the gate's wrapper passes it on too. Tests T27j. A well-formed offer on a scored network
 is decided as before.
 
 The tool-call hook's decisions do not change: `fetchMerchantCard` and `applyWashFlaggedPolicy` are

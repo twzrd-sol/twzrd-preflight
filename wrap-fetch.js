@@ -1,21 +1,21 @@
 /**
  * HTTP 402 intercept for twzrd-preflight.
  *
- * Thin wrapper around twzrd-x402-gate@0.29.0 policy (the same steps as the gate's
- * own wrapFetchWithTwzrdGate): on 402, read the requirements (v2 PAYMENT-REQUIRED
- * header first, then the body) and approve EVERY distinct accepts[] entry via
- * preflight + merchant_card wash refuse. Denied 402s throw before the caller can
- * attach a payment / invoke a signer. Non-402 responses pass through with no intel
- * call.
+ * Thin wrapper around twzrd-x402-gate@0.29.0 policy (a copy of the steps of the gate's
+ * own wrapFetchWithTwzrdGate, with this plugin's refusal error and record): on 402, read
+ * the requirements (v2 PAYMENT-REQUIRED header first, then the body) and approve EVERY
+ * distinct accepts[] entry via preflight + merchant_card wash refuse. Denied 402s throw
+ * before the caller can attach a payment / invoke a signer. Non-402 responses pass
+ * through with no intel call.
  *
  * Public 0.29.0 APIs used here: isUsdcRequirement, priceUsdcFromAmountMicro, requirementAsset,
- * resolveConfig, resolveRequirementFields, toMicroUsd, twzrdApprovePayment.
+ * resolveConfig, resolveRequirementFields, toMicroUsd, twzrdApprovePayment, twzrdSentinelRefusal.
  * resolveRequirementFields reports `conflict` (amount_field_conflict,
  * amount_malformed, payto_field_conflict) and leaves the field undefined; that is
  * refused here, never resolved by precedence. The gate's paymentRequiredFromResponse
  * and distinctOffers are not package exports, so their logic is mirrored below, and so is
- * the strict base64 reader the gate decodes the PAYMENT-REQUIRED header with (gate 0.22.0). createTwzrdBeforePaymentHook is the PayAI
- * beforePayment seat, not this wrap.
+ * the strict base64 reader the gate decodes the PAYMENT-REQUIRED header with (gate 0.22.0).
+ * createTwzrdBeforePaymentHook is the PayAI beforePayment seat, not this wrap.
  */
 import {
   isUsdcRequirement,
@@ -25,6 +25,7 @@ import {
   resolveRequirementFields,
   toMicroUsd,
   twzrdApprovePayment,
+  twzrdSentinelRefusal,
 } from "twzrd-x402-gate";
 
 /** Same limits and reason code as the gate's own wrappers (twzrd-x402-gate 0.29.0). */
@@ -136,7 +137,14 @@ export function wrapFetchWithTwzrdPreflight(innerFetch, opts = {}) {
     } catch (err) {
       refuseAndThrow({ payTo: null, url, reason: err.message });
     }
-    if (paymentRequired === null) return resp; // no header, no JSON body: nothing payable
+    if (paymentRequired === null) {
+      // No header and no JSON body: nothing an x402 payer can pay from and nothing to score, so
+      // it is handed back. A payer speaking another dialect may still pay from it, so not while
+      // .kill is present or .pause is in force: the gate's own wrapper refuses it then too.
+      const halted = twzrdSentinelRefusal(cfg);
+      if (halted !== undefined) refuseAndThrow({ payTo: null, url, reason: halted });
+      return resp;
+    }
 
     // The payer picks which accepts[] entry it pays, so every distinct entry must pass
     // before the payer sees the 402 (gate 0.11.2). One free approval per entry.
@@ -176,12 +184,22 @@ export function wrapFetchWithTwzrdPreflight(innerFetch, opts = {}) {
       // Intel's spend ceiling binds an approved USDC offer too (gate 0.28.0; the gate's own
       // wrapper runs this in firstRefusedOffer, which is not a package export): an amount above
       // the card's maximum_recommended_spend_usdc, else its recommended_cap_usdc, is refused,
-      // compared in exact base units. As in the gate, a cap toMicroUsd cannot read throws.
+      // compared in exact base units.
       if (isUsdcRequirement(offer) && f.amount !== undefined && /^\d+$/.test(f.amount)) {
         const card = approval.card ?? {};
         const cap = card.maximum_recommended_spend_usdc ?? card.recommended_cap_usdc;
-        if (typeof cap === "number" && Number.isFinite(cap) && cap >= 0 && BigInt(f.amount) > toMicroUsd(String(cap))) {
-          refuseAndThrow({ payTo: f.payTo ?? null, url, reason: "intel_recommended_cap_exceeded" });
+        if (typeof cap === "number" && Number.isFinite(cap) && cap >= 0) {
+          let capMicro;
+          try {
+            capMicro = toMicroUsd(String(cap));
+          } catch (err) {
+            // A cap that is not a 6-decimal amount (1e-7, 0.0000001, 1e21): the gate's wrapper
+            // throws here too. Refuse with this plugin's error and record, not a bare Error.
+            refuseAndThrow({ payTo: f.payTo ?? null, url, reason: err.message });
+          }
+          if (BigInt(f.amount) > capMicro) {
+            refuseAndThrow({ payTo: f.payTo ?? null, url, reason: "intel_recommended_cap_exceeded" });
+          }
         }
       }
     }
