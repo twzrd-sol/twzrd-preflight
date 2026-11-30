@@ -1,30 +1,34 @@
 /**
  * HTTP 402 intercept for twzrd-preflight.
  *
- * Thin wrapper around twzrd-x402-gate@0.20.2 policy (the same steps as the gate's
- * own wrapFetchWithTwzrdGate): on 402, read the requirements (v2 PAYMENT-REQUIRED
- * header first, then the body) and approve EVERY distinct accepts[] entry via
- * preflight + merchant_card wash refuse. Denied 402s throw before the caller can
- * attach a payment / invoke a signer. Non-402 responses pass through with no intel
- * call.
+ * Thin wrapper around twzrd-x402-gate@0.29.0 policy (a copy of the steps of the gate's
+ * own wrapFetchWithTwzrdGate, with this plugin's refusal error and record): on 402, read
+ * the requirements (v2 PAYMENT-REQUIRED header first, then the body) and approve EVERY
+ * distinct accepts[] entry via preflight + merchant_card wash refuse. Denied 402s throw
+ * before the caller can attach a payment / invoke a signer. Non-402 responses pass
+ * through with no intel call.
  *
- * Public 0.20.2 APIs used here: priceUsdcFromAmountMicro, requirementAsset,
- * resolveConfig, resolveRequirementFields, twzrdApprovePayment.
+ * Public 0.29.0 APIs used here: isUsdcRequirement, priceUsdcFromAmountMicro, requirementAsset,
+ * resolveConfig, resolveRequirementFields, toMicroUsd, twzrdApprovePayment, twzrdSentinelRefusal.
  * resolveRequirementFields reports `conflict` (amount_field_conflict,
  * amount_malformed, payto_field_conflict) and leaves the field undefined; that is
  * refused here, never resolved by precedence. The gate's paymentRequiredFromResponse
- * and distinctOffers are not package exports, so their logic is mirrored below. createTwzrdBeforePaymentHook is the PayAI
- * beforePayment seat, not this wrap.
+ * and distinctOffers are not package exports, so their logic is mirrored below, and so is
+ * the strict base64 reader the gate decodes the PAYMENT-REQUIRED header with (gate 0.22.0).
+ * createTwzrdBeforePaymentHook is the PayAI beforePayment seat, not this wrap.
  */
 import {
+  isUsdcRequirement,
   priceUsdcFromAmountMicro,
   requirementAsset,
   resolveConfig,
   resolveRequirementFields,
+  toMicroUsd,
   twzrdApprovePayment,
+  twzrdSentinelRefusal,
 } from "twzrd-x402-gate";
 
-/** Same limits and reason code as the gate's own wrappers (twzrd-x402-gate 0.20.2). */
+/** Same limits and reason code as the gate's own wrappers (twzrd-x402-gate 0.29.0). */
 export const MAX_DISTINCT_OFFERS = 8;
 export const TOO_MANY_PAYMENT_OPTIONS = "too_many_payment_options";
 
@@ -82,7 +86,7 @@ function requestUrl(input) {
  * Defaults: refuseWashFlagged on, fail-closed (failOpen false).
  * refuseWashUnknown, refuseUnevaluated and refuseUncappedWarn pass through when they are
  * booleans, so the plugin config that opts the tool-call hook out opts this wrap out too.
- * Unset, the gate decides: its TWZRD_REFUSE_* env var, else on (gate 0.20.2 defaults).
+ * Unset, the gate decides: its TWZRD_REFUSE_* env var, else on (gate 0.29.0 defaults).
  */
 export function gateConfigFromPluginOpts(opts = {}) {
   const fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
@@ -133,7 +137,14 @@ export function wrapFetchWithTwzrdPreflight(innerFetch, opts = {}) {
     } catch (err) {
       refuseAndThrow({ payTo: null, url, reason: err.message });
     }
-    if (paymentRequired === null) return resp; // no header, no JSON body: nothing payable
+    if (paymentRequired === null) {
+      // No header and no JSON body: nothing an x402 payer can pay from and nothing to score, so
+      // it is handed back. A payer speaking another dialect may still pay from it, so not while
+      // .kill is present or .pause is in force: the gate's own wrapper refuses it then too.
+      const halted = twzrdSentinelRefusal(cfg);
+      if (halted !== undefined) refuseAndThrow({ payTo: null, url, reason: halted });
+      return resp;
+    }
 
     // The payer picks which accepts[] entry it pays, so every distinct entry must pass
     // before the payer sees the 402 (gate 0.11.2). One free approval per entry.
@@ -170,6 +181,27 @@ export function wrapFetchWithTwzrdPreflight(innerFetch, opts = {}) {
           verdict: approval.verdict ?? "block",
         });
       }
+      // Intel's spend ceiling binds an approved USDC offer too (gate 0.28.0; the gate's own
+      // wrapper runs this in firstRefusedOffer, which is not a package export): an amount above
+      // the card's maximum_recommended_spend_usdc, else its recommended_cap_usdc, is refused,
+      // compared in exact base units.
+      if (isUsdcRequirement(offer) && f.amount !== undefined && /^\d+$/.test(f.amount)) {
+        const card = approval.card ?? {};
+        const cap = card.maximum_recommended_spend_usdc ?? card.recommended_cap_usdc;
+        if (typeof cap === "number" && Number.isFinite(cap) && cap >= 0) {
+          let capMicro;
+          try {
+            capMicro = toMicroUsd(String(cap));
+          } catch (err) {
+            // A cap that is not a 6-decimal amount (1e-7, 0.0000001, 1e21): the gate's wrapper
+            // throws here too. Refuse with this plugin's error and record, not a bare Error.
+            refuseAndThrow({ payTo: f.payTo ?? null, url, reason: err.message });
+          }
+          if (BigInt(f.amount) > capMicro) {
+            refuseAndThrow({ payTo: f.payTo ?? null, url, reason: "intel_recommended_cap_exceeded" });
+          }
+        }
+      }
     }
     return resp;
   };
@@ -193,7 +225,7 @@ async function paymentRequiredFrom(resp) {
   if (header) {
     let decoded;
     try {
-      decoded = JSON.parse(Buffer.from(header, "base64").toString("utf8"));
+      decoded = JSON.parse(base64ToUtf8Strict(header));
     } catch {
       throw new Error("undecodable PAYMENT-REQUIRED header");
     }
@@ -207,6 +239,25 @@ async function paymentRequiredFrom(resp) {
   } catch {
     return null;
   }
+}
+
+const CANONICAL_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+/**
+ * The UTF-8 text a PAYMENT-REQUIRED header encodes, read the way the gate reads it since 0.22.0
+ * (its strict-base64.js, not a package export): RFC 4648 section 4 base64 in canonical form
+ * only. That is the standard alphabet, `=` padding to a multiple of four, no whitespace or
+ * other characters, and zero in the unused low bits, so each byte string has one accepted
+ * text. Buffer alone also takes base64url, missing padding and stray characters, so a header
+ * the gate refuses still read here. Throws on any other spelling.
+ */
+function base64ToUtf8Strict(text) {
+  if (typeof text !== "string" || !CANONICAL_BASE64.test(text)) {
+    throw new TypeError("not canonical RFC 4648 base64");
+  }
+  const bytes = Buffer.from(text, "base64");
+  if (bytes.toString("base64") !== text) throw new TypeError("not canonical RFC 4648 base64");
+  return bytes.toString("utf8");
 }
 
 /** Distinct offer objects, keyed the way the gate keys them (recipient, amount, asset, network, conflict). */

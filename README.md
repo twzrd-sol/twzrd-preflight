@@ -5,14 +5,93 @@
 > `twzrd-x402-gate`). Its gate pin is not bumped on each gate release; the live, maintained
 > surface is the gate itself (`twzrd-x402-gate` in `twzrd-sol/twzrd-trust`). The plugin was
 > frozen on 2026-10-23 after a 90-day usage review: every call it made to intel fell on its own
-> release and test days, with no external host running it. 0.5.1 is a security release that
-> moves the gate dependency to `^0.20.2` (see [0.5.1](#051-security-release)). The 402 wrap is the gate's
-> own wrapper with its defaults. The hook copies the gate's readiness and wash rules, with the
-> differences listed under [Gate rules](#gate-rules), and agrees with the gate on all 17 shared
-> guard vectors.
+> release and test days, with no external host running it. 0.6.0 moves the gate dependency to
+> `^0.29.0` (see [0.6.0](#060)); 0.5.1 had moved it to `^0.20.2`. The 402 wrap runs the steps
+> of the gate's own wrapper (a copy: some of the gate's readers are not exports), with this
+> plugin's defaults: fail-closed and `refuseWashFlagged` on. The hook copies the gate's
+> readiness and wash rules, with the differences listed under [Gate rules](#gate-rules), and
+> agrees with the gate on all 17 shared guard vectors.
 
-OpenClaw plugin **0.5.1**: install = intercept. Depends on **`twzrd-x402-gate@^0.20.2`**
-(0.20.2 or a later 0.20.x patch).
+OpenClaw plugin **0.6.0**: install = intercept. Depends on **`twzrd-x402-gate@^0.29.0`**
+(0.29.0 or a later 0.29.x patch).
+
+## 0.6.0
+
+0.6.0 moves the gate dependency from `^0.20.2` to `^0.29.0`. On a 0.x version `^0.20.2` stops at
+0.20.x, so 0.5.1 never received gate 0.21.0 to 0.29.0. Some of those releases turn an allow into a
+refusal on the path the 402 wrap calls, so this is a minor release.
+
+What the 402 wrap (`wrapFetchWithTwzrdPreflight`, `installTwzrdFetchWrap`) newly refuses, each
+before intel is asked unless noted:
+
+- An undecodable `PAYMENT-REQUIRED` header now includes any spelling that is not canonical
+  RFC 4648 base64: base64url characters, missing `=` padding, whitespace or other characters, or
+  unused bits set (gate 0.22.0). The gate's reader is not a package export, so the wrap mirrors
+  it, as it mirrors the gate's header and offer readers. `@x402/core` and `x402-solana` write
+  canonical base64. Refused with `failMode: "open"` as well.
+- `auth_capture_refused`: an offer with the `auth-capture` scheme, on any network (gate 0.24.0).
+- `svm_upto_refused`: an `upto` offer on Solana (gate 0.24.0).
+- `gateway_verifying_contract_refused`, `gateway_version_refused`, `gateway_timeout_refused`: a
+  Circle Gateway batching offer (`extra.name: "GatewayWalletBatched"`) whose `verifyingContract` is
+  not one of Gateway's wallet contracts, whose `version` is set to anything but `"1"` or `"2"` (a
+  missing version reads as `"1"`), or whose `maxTimeoutSeconds` is negative, not an integer, or
+  above 8 days (gate 0.26.0).
+- `intel_recommended_cap_exceeded`: a USDC offer whose amount is above the card's
+  `maximum_recommended_spend_usdc`, even when intel's decision is `allow` (gate 0.28.0, in the offer
+  loop of the gate's own wrapper). Decided after preflight, compared in exact base units. An amount
+  above `recommended_cap_usdc` was already refused by the approval itself (on a scored card
+  `twzrd_over_recommended_cap_<price>_gt_<cap>`, for an unevaluated seller a `twzrd_unevaluated_*`
+  reason) and still is. A cap that is not a 6-decimal amount (`1e-7`) refuses the offer too, as in
+  the gate. The gate does this in
+  `firstRefusedOffer`, which is not a package export, so the wrap runs the same check with the
+  gate's `isUsdcRequirement` and `toMicroUsd`.
+- `network_malformed` now also covers an `eip155:` id whose chain reference is not a plain
+  decimal (`eip155:08453`, `eip155:0x2105`) (gate 0.25.1).
+- On a network TWZRD does not score (Arc, Base Sepolia, Polygon and others), in the default
+  `observe` mode:
+  - `twzrd_non_usdc_asset` for an asset the gate's USDC table does not list for that network
+    (gate 0.26.0). Before, only Solana labels were checked.
+  - `twzrd_over_unscored_cap_<price>_gt_<cap>` above 0.10 USDC per offer, and
+    `twzrd_unscored_price_unknown` when the price cannot be read (gate 0.26.0). The plugin passes
+    no option for this ceiling, so `TWZRD_UNSCORED_MAX_USDC` on the host sets it. Arc USDC is
+    priced from gate 0.25.0, so the ceiling applies to it.
+  - `twzrd_card_unreachable_fail_closed` when the payee's merchant card does not answer, under the
+    default `failMode: "closed"` (gate 0.25.1). This one is decided after the card is asked.
+    `failMode: "open"` keeps the allow.
+
+Tests T27e to T27i cover each item. Each gate refusal test fails when the plugin runs on gate
+0.20.2, the header tests fail on the 0.5.1 decoder, and the two `intel_recommended_cap_exceeded`
+cases fail without the wrap's cap check.
+
+One gap 0.5.1 had is closed: while `.kill` is present or `.pause` is in force, a 402 with no
+`PAYMENT-REQUIRED` header and no JSON body is now refused (`twzrd_kill_switch`,
+`twzrd_payment_paused`, `twzrd_pause_corrupt`), as the gate's own wrapper refuses it in 0.20.2 and
+0.29.0. It was handed back. With no halt file it is still handed back: the x402 payer cannot pay
+it, and the gate's wrapper passes it on too. Tests T27j. A well-formed offer on a scored network
+is decided as before.
+
+The tool-call hook's decisions do not change: `fetchMerchantCard` and `applyWashFlaggedPolicy` are
+the same in 0.29.0 as in 0.20.2, and so are the four rules the hook copies (`isUnevaluatedCard`,
+`evaluateReadinessCard`, `washEvidenceFromCard`, `decisionFromApproval`). It still agrees with
+the gate on all 17 shared guard vectors.
+
+The other gate changes in the range do not change what this plugin decides:
+
+- 0.21.0: `routerProfile`, and the options `withTwzrdGuard` and `evaluate_x402_resource` pass
+  through. This plugin calls neither. `washMaxUsdc: null` now means no soft cap; the plugin
+  passes no `washMaxUsdc`, so `TWZRD_WASH_MAX_USDC` applies as before.
+- 0.22.0: the bound-transaction instruction allowlist (`requireOfferBinding`) and the
+  `requireLogInclusion` receipt check. This plugin sets neither option.
+- 0.22.1: route templates in discovery, directory rows and `onWarnUpsell`. Not called or set.
+- 0.23.0, 0.24.0 (other than the two schemes above), 0.27.0, 0.28.0 (other than the cap above)
+  and 0.28.1: spend ledgers,
+  `createTwzrdPolicyFetch`, `createTwzrdPayingFetch` and its fallback route, EVM recipient case,
+  bound transactions, `createBuyerFetch`, `createGuardedX402Fetch` and MPP spend accounting. This
+  plugin calls none of them.
+- 0.25.0: the `AbortSignal` fix in `createGuardedX402Fetch`. Not called.
+- 0.26.0: `safeFetch` now checks every offer. Not called; the wrap has checked every offer since
+  0.4.0.
+- 0.29.0: the `createBuyerFetch` first-buyer opt-in. Not called.
 
 ## 0.5.1 (security release)
 
@@ -126,11 +205,11 @@ and T29).
 
 `wrapFetchWithTwzrdPreflight` runs TWZRD preflight + merchant_card **wash refuse**
 on every HTTP **402** before a signer can attach payment. Defaults: **enforce**,
-**fail-closed**, **refuseWashFlagged on**, and gate 0.20.2's `refuseWashUnknown`,
+**fail-closed**, **refuseWashFlagged on**, and gate 0.29.0's `refuseWashUnknown`,
 `refuseUncappedWarn` and `refuseUnevaluated` on. Shadow / fail-open / each opt-out are opt-in.
 
 Since 0.4.0 it reads a 402 the way the payer does and checks every offer the payer
-could pick, matching the gate's own wrapper (`twzrd-x402-gate@0.20.2`):
+could pick, matching the gate's own wrapper (`twzrd-x402-gate@0.29.0`):
 
 - x402 v2 requirements are read from the `PAYMENT-REQUIRED` header (base64 JSON)
   before the body. An undecodable header is refused. 0.3.0 refused every
@@ -209,7 +288,7 @@ Each piece below works alone. Plugged into the hosted checks, they form one pre-
 
 ```bash
 npm install twzrd-preflight
-# depends on twzrd-x402-gate@^0.20.2
+# depends on twzrd-x402-gate@^0.29.0
 ```
 
 Register in your OpenClaw config:
@@ -344,7 +423,7 @@ Built-in coverage: AgentCash MCP tools + exec/curl x402 payments. For other paym
 
 ## Gate rules
 
-The tool-call hook's rules copy `twzrd-x402-gate` 0.20.2 (`evaluateReadinessCard` and the
+The tool-call hook's rules copy `twzrd-x402-gate` 0.29.0 (`evaluateReadinessCard` and the
 merchant-card wash check), with the gate's reason strings. They run in the gate's order:
 
 | Refuses | Reason | Opt-out |
@@ -406,7 +485,7 @@ T10e) run on 24 only, because openclaw needs Node >=24.16.
 `onDecision`, which must fire exactly once and match what the hook did.
 
 Verified against OpenClaw **2026.7.1-2** (`openclaw.build.openclawVersion` + T10c).
-Gate dependency: `twzrd-x402-gate@^0.20.2`; the tests run on 0.20.2, the locked version. Refuse-bin spawn without `@x402/*` peers is a
+Gate dependency: `twzrd-x402-gate@^0.29.0`; the tests run on 0.29.0, the locked version. Refuse-bin spawn without `@x402/*` peers is a
 missing-peer fail (exit 2), not a live dogfood EXTERNAL_RUN.
 
 ## CLI
