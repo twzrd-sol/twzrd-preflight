@@ -459,9 +459,9 @@ await t("T12 factory defaults are enforce + fail-closed + wash refuse", async ()
   const pluginManifest = JSON.parse(
     await readFile(new URL("../openclaw.plugin.json", import.meta.url), "utf8"),
   );
-  assert(pkg.version === "0.5.1", `package.json version ${pkg.version}`);
-  assert(pluginManifest.version === "0.5.1", `plugin manifest version ${pluginManifest.version}`);
-  assert(pkg.dependencies?.["twzrd-x402-gate"] === "^0.20.2", `gate dependency ${pkg.dependencies?.["twzrd-x402-gate"]}`);
+  assert(pkg.version === "0.6.0", `package.json version ${pkg.version}`);
+  assert(pluginManifest.version === "0.6.0", `plugin manifest version ${pluginManifest.version}`);
+  assert(pkg.dependencies?.["twzrd-x402-gate"] === "^0.29.0", `gate dependency ${pkg.dependencies?.["twzrd-x402-gate"]}`);
   assert(pluginManifest.configSchema.properties.mode.default === "enforce", "manifest mode default");
   assert(
     pluginManifest.configSchema.properties.failMode.default === "closed",
@@ -621,15 +621,16 @@ function makeWashIntelFetch(counter) {
   };
 }
 
-await t("T17 gate dependency is ^0.20.2, the installed gate satisfies it + 0.20.2 APIs export", async () => {
+await t("T17 gate dependency is ^0.29.0, the installed gate satisfies it + 0.29.0 APIs export", async () => {
   const dir = path.join(fileURLToPath(new URL("../", import.meta.url)), "node_modules", "twzrd-x402-gate");
   const gatePkg = JSON.parse(await readFile(path.join(dir, "package.json"), "utf8"));
   const selfPkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
   const range = selfPkg.dependencies?.["twzrd-x402-gate"];
-  assert(range === "^0.20.2", `gate dependency range ${range}`);
-  // ^0.20.2 on a 0.x version is >=0.20.2 <0.21.0. A gate below 0.20.2 lacks the security refusals.
-  const patch = /^0\.20\.(\d+)$/.exec(gatePkg.version);
-  assert(patch !== null && Number(patch[1]) >= 2, `installed gate ${gatePkg.version} is outside ^0.20.2`);
+  assert(range === "^0.29.0", `gate dependency range ${range}`);
+  // ^0.29.0 on a 0.x version is >=0.29.0 <0.30.0. A gate below 0.29.0 lacks refusals the
+  // README 0.6.0 section lists (T27e to T27h).
+  const patch = /^0\.29\.(\d+)$/.exec(gatePkg.version);
+  assert(patch !== null, `installed gate ${gatePkg.version} is outside ^0.29.0`);
   assert(GATE_CLIENT_VERSION === gatePkg.version, `CLIENT_VERSION ${GATE_CLIENT_VERSION} vs installed ${gatePkg.version}`);
   assert(typeof createTwzrdBeforePaymentHook === "function", "createTwzrdBeforePaymentHook export");
   assert(
@@ -640,7 +641,7 @@ await t("T17 gate dependency is ^0.20.2, the installed gate satisfies it + 0.20.
   const wrapCode = wrapRaw.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
   assert(
     !/\bpaymentRequiredFromResponse\b/.test(wrapCode),
-    "wrap-fetch must not import paymentRequiredFromResponse (not a 0.20.2 package export)",
+    "wrap-fetch must not import paymentRequiredFromResponse (not a 0.29.0 package export)",
   );
 });
 
@@ -947,6 +948,107 @@ await t("T27c a numeric amount still reads: clean seller passes", async () => {
   const counter = { intel: 0, preflightSellers: [] };
   const { resp, err } = await runGated(header402([offer(CLEAN_PAYTO, { amount: 10000 })]), counter);
   assert(err === null, `numeric amount must pass, got ${err?.message}`);
+  assert(resp?.status === 402, `402 returned to the payer, got ${resp?.status}`);
+});
+
+// ---- gate 0.22.0: the PAYMENT-REQUIRED header is read as canonical base64 only ----
+/** Canonical base64 of a one-offer v2 body, shifted until it carries both a + or / and = padding. */
+function canonicalHeaderFixture() {
+  const body = JSON.stringify({ x402Version: 2, accepts: [offer(CLEAN_PAYTO)], note: "~~~?>?" });
+  for (let lead = 0; lead < 3; lead++) {
+    for (let trail = 0; trail < 3; trail++) {
+      const text = " ".repeat(lead) + body + " ".repeat(trail);
+      const b64 = Buffer.from(text).toString("base64");
+      if (/[+/]/.test(b64) && b64.endsWith("=")) return b64;
+    }
+  }
+  throw new Error("no fixture alignment carries both + or / and padding");
+}
+const CANON_HEADER = canonicalHeaderFixture();
+
+await t("T27e control: the canonical spelling of the fixture header passes", async () => {
+  const counter = { intel: 0, preflightSellers: [] };
+  const { resp, err } = await runGated(header402([], CANON_HEADER), counter);
+  assert(err === null, `canonical header must pass, got ${err?.message}`);
+  assert(resp?.status === 402, `402 returned to the payer, got ${resp?.status}`);
+  assert(counter.preflightSellers.includes(CLEAN_PAYTO), `intel saw ${JSON.stringify(counter.preflightSellers)}`);
+});
+
+for (const [label, header] of [
+  ["unpadded", CANON_HEADER.replace(/=+$/, "")],
+  ["base64url alphabet", CANON_HEADER.replace(/\+/g, "-").replace(/\//g, "_")],
+  ["a space inside", CANON_HEADER.slice(0, 8) + " " + CANON_HEADER.slice(8)],
+  ["a stray character", CANON_HEADER.slice(0, 8) + "!" + CANON_HEADER.slice(8)],
+]) {
+  await t(`T27f PAYMENT-REQUIRED header with ${label} → undecodable before intel, failMode open included`, async () => {
+    assert(header !== CANON_HEADER, "the mutation must change the header");
+    // Buffer reads every one of these as the canonical body; the 0.5.1 wrap passed them.
+    assert(Buffer.from(header, "base64").toString("utf8").includes(CLEAN_PAYTO), "Buffer still reads the offer");
+    const counter = { intel: 0, preflightSellers: [] };
+    const { err } = await runGated(header402([], header), counter, { failMode: "open" });
+    assert(err instanceof TwzrdPaymentBlockedError, `expected block, got ${err}`);
+    assert(err.message.includes("undecodable PAYMENT-REQUIRED header"), `reason: ${err.message}`);
+    assert(counter.intel === 0, `intel must not be called, got ${counter.intel}`);
+  });
+}
+
+// ---- gates 0.24.0 to 0.26.0: offer shapes the 402 wrap refuses before intel ----
+const EVM_PAYTO = "0x1111111111111111111111111111111111111111";
+const ARC_USDC = "0x3600000000000000000000000000000000000000";
+const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+for (const [label, extra, reason] of [
+  ["auth-capture scheme", { scheme: "auth-capture" }, "auth_capture_refused"],
+  ["upto scheme on Solana", { scheme: "upto" }, "svm_upto_refused"],
+  [
+    "Gateway batching offer naming another contract",
+    { network: "eip155:8453", payTo: EVM_PAYTO, asset: BASE_USDC, extra: { name: "GatewayWalletBatched", verifyingContract: EVM_PAYTO, version: "1" } },
+    "gateway_verifying_contract_refused",
+  ],
+  [
+    "Gateway batching offer with version 3",
+    { network: "eip155:8453", payTo: EVM_PAYTO, asset: BASE_USDC, extra: { name: "GatewayWalletBatched", verifyingContract: "0x77777777dcc4d5a8b6e418fd04d8997ef11000ee", version: "3" } },
+    "gateway_version_refused",
+  ],
+  ["non-canonical eip155 id", { network: "eip155:08453", payTo: EVM_PAYTO, asset: BASE_USDC }, "network_malformed"],
+  ["unscored network, asset not in the USDC table", { network: "eip155:5042", payTo: EVM_PAYTO, asset: EVM_PAYTO }, "twzrd_non_usdc_asset"],
+  ["unscored network over the 0.10 ceiling", { network: "eip155:5042", payTo: EVM_PAYTO, asset: ARC_USDC, amount: "200000" }, "twzrd_over_unscored_cap_0.2_gt_0.1"],
+]) {
+  await t(`T27g ${label} → ${reason} before intel`, async () => {
+    const counter = { intel: 0, preflightSellers: [] };
+    const { err } = await runGated(header402([offer(CLEAN_PAYTO, extra)]), counter);
+    assert(err instanceof TwzrdPaymentBlockedError, `expected block, got ${err}`);
+    assert(err.message.includes(reason), `reason: ${err.message}`);
+    assert(counter.intel === 0, `intel must not be called, got ${counter.intel}`);
+  });
+}
+
+// ---- gate 0.25.1: a merchant-card outage refuses on the unscored observe path ----
+/** No preflight on an unscored network; the merchant card answers 503. */
+function makeUnscoredCardOutage(counter) {
+  return async (input, init) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.includes("/merchant_card/")) {
+      counter.card += 1;
+      return new Response("unavailable", { status: 503 });
+    }
+    counter.other += 1;
+    throw new Error(`unexpected ${init?.method} ${url}`);
+  };
+}
+const ARC_OFFER = offer(EVM_PAYTO, { network: "eip155:5042", asset: ARC_USDC, amount: "50000" });
+
+await t("T27h Arc USDC under the ceiling, merchant card down → twzrd_card_unreachable_fail_closed (fail-closed default)", async () => {
+  const counter = { card: 0, other: 0 };
+  const { err } = await runGated(header402([ARC_OFFER]), counter, { fetch: makeUnscoredCardOutage(counter) });
+  assert(err instanceof TwzrdPaymentBlockedError, `expected block, got ${err}`);
+  assert(err.message.includes("twzrd_card_unreachable_fail_closed"), `reason: ${err.message}`);
+  assert(counter.card >= 1 && counter.other === 0, `card ${counter.card} other ${counter.other}`);
+});
+
+await t("T27h failMode open keeps the observe allow on the same outage", async () => {
+  const counter = { card: 0, other: 0 };
+  const { resp, err } = await runGated(header402([ARC_OFFER]), counter, { fetch: makeUnscoredCardOutage(counter), failMode: "open" });
+  assert(err === null, `fail-open must pass, got ${err?.message}`);
   assert(resp?.status === 402, `402 returned to the payer, got ${resp?.status}`);
 });
 

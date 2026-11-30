@@ -1,19 +1,20 @@
 /**
  * HTTP 402 intercept for twzrd-preflight.
  *
- * Thin wrapper around twzrd-x402-gate@0.20.2 policy (the same steps as the gate's
+ * Thin wrapper around twzrd-x402-gate@0.29.0 policy (the same steps as the gate's
  * own wrapFetchWithTwzrdGate): on 402, read the requirements (v2 PAYMENT-REQUIRED
  * header first, then the body) and approve EVERY distinct accepts[] entry via
  * preflight + merchant_card wash refuse. Denied 402s throw before the caller can
  * attach a payment / invoke a signer. Non-402 responses pass through with no intel
  * call.
  *
- * Public 0.20.2 APIs used here: priceUsdcFromAmountMicro, requirementAsset,
+ * Public 0.29.0 APIs used here: priceUsdcFromAmountMicro, requirementAsset,
  * resolveConfig, resolveRequirementFields, twzrdApprovePayment.
  * resolveRequirementFields reports `conflict` (amount_field_conflict,
  * amount_malformed, payto_field_conflict) and leaves the field undefined; that is
  * refused here, never resolved by precedence. The gate's paymentRequiredFromResponse
- * and distinctOffers are not package exports, so their logic is mirrored below. createTwzrdBeforePaymentHook is the PayAI
+ * and distinctOffers are not package exports, so their logic is mirrored below, and so is
+ * the strict base64 reader the gate decodes the PAYMENT-REQUIRED header with (gate 0.22.0). createTwzrdBeforePaymentHook is the PayAI
  * beforePayment seat, not this wrap.
  */
 import {
@@ -24,7 +25,7 @@ import {
   twzrdApprovePayment,
 } from "twzrd-x402-gate";
 
-/** Same limits and reason code as the gate's own wrappers (twzrd-x402-gate 0.20.2). */
+/** Same limits and reason code as the gate's own wrappers (twzrd-x402-gate 0.29.0). */
 export const MAX_DISTINCT_OFFERS = 8;
 export const TOO_MANY_PAYMENT_OPTIONS = "too_many_payment_options";
 
@@ -82,7 +83,7 @@ function requestUrl(input) {
  * Defaults: refuseWashFlagged on, fail-closed (failOpen false).
  * refuseWashUnknown, refuseUnevaluated and refuseUncappedWarn pass through when they are
  * booleans, so the plugin config that opts the tool-call hook out opts this wrap out too.
- * Unset, the gate decides: its TWZRD_REFUSE_* env var, else on (gate 0.20.2 defaults).
+ * Unset, the gate decides: its TWZRD_REFUSE_* env var, else on (gate 0.29.0 defaults).
  */
 export function gateConfigFromPluginOpts(opts = {}) {
   const fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
@@ -193,7 +194,7 @@ async function paymentRequiredFrom(resp) {
   if (header) {
     let decoded;
     try {
-      decoded = JSON.parse(Buffer.from(header, "base64").toString("utf8"));
+      decoded = JSON.parse(base64ToUtf8Strict(header));
     } catch {
       throw new Error("undecodable PAYMENT-REQUIRED header");
     }
@@ -207,6 +208,25 @@ async function paymentRequiredFrom(resp) {
   } catch {
     return null;
   }
+}
+
+const CANONICAL_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+/**
+ * The UTF-8 text a PAYMENT-REQUIRED header encodes, read the way the gate reads it since 0.22.0
+ * (its strict-base64.js, not a package export): RFC 4648 section 4 base64 in canonical form
+ * only. That is the standard alphabet, `=` padding to a multiple of four, no whitespace or
+ * other characters, and zero in the unused low bits, so each byte string has one accepted
+ * text. Buffer alone also takes base64url, missing padding and stray characters, so a header
+ * the gate refuses still read here. Throws on any other spelling.
+ */
+function base64ToUtf8Strict(text) {
+  if (typeof text !== "string" || !CANONICAL_BASE64.test(text)) {
+    throw new TypeError("not canonical RFC 4648 base64");
+  }
+  const bytes = Buffer.from(text, "base64");
+  if (bytes.toString("base64") !== text) throw new TypeError("not canonical RFC 4648 base64");
+  return bytes.toString("utf8");
 }
 
 /** Distinct offer objects, keyed the way the gate keys them (recipient, amount, asset, network, conflict). */
