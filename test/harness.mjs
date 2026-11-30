@@ -628,7 +628,7 @@ await t("T17 gate dependency is ^0.29.0, the installed gate satisfies it + 0.29.
   const range = selfPkg.dependencies?.["twzrd-x402-gate"];
   assert(range === "^0.29.0", `gate dependency range ${range}`);
   // ^0.29.0 on a 0.x version is >=0.29.0 <0.30.0. A gate below 0.29.0 lacks refusals the
-  // README 0.6.0 section lists (T27e to T27h).
+  // README 0.6.0 section lists (T27e to T27i).
   const patch = /^0\.29\.(\d+)$/.exec(gatePkg.version);
   assert(patch !== null, `installed gate ${gatePkg.version} is outside ^0.29.0`);
   assert(GATE_CLIENT_VERSION === gatePkg.version, `CLIENT_VERSION ${GATE_CLIENT_VERSION} vs installed ${gatePkg.version}`);
@@ -1051,6 +1051,48 @@ await t("T27h failMode open keeps the observe allow on the same outage", async (
   assert(err === null, `fail-open must pass, got ${err?.message}`);
   assert(resp?.status === 402, `402 returned to the payer, got ${resp?.status}`);
 });
+
+// ---- gate 0.28.0: Intel's spend ceiling binds an approved USDC offer (the gate's wrapper) ----
+/** Preflight answers allow with `cardFields`; the merchant card has full coverage. */
+function makeCapIntel(counter, cardFields) {
+  return async (input, init) => {
+    const url = typeof input === "string" ? input : input.url;
+    counter.intel += 1;
+    if (String(init?.method ?? "GET").toUpperCase() === "POST" && url.includes("/preflight")) {
+      const body = JSON.parse(init?.body ?? "{}");
+      return jsonResponse({
+        readiness_card: { decision: "allow", trust_score: 85, score: 85, can_spend: true, seller_wallet: body.seller_wallet, ...cardFields },
+      });
+    }
+    if (url.includes("/merchant_card/")) return jsonResponse(FULL_COVERAGE);
+    throw new Error(`unexpected ${init?.method} ${url}`);
+  };
+}
+
+// The approval already refused an amount over recommended_cap_usdc (twzrd_over_recommended_cap_*);
+// what 0.28.0 adds is maximum_recommended_spend_usdc, which the approval does not read.
+for (const [label, cardFields, reason] of [
+  ["maximum_recommended_spend_usdc 0.001 beats recommended_cap_usdc 1", { maximum_recommended_spend_usdc: 0.001, recommended_cap_usdc: 1 }, "intel_recommended_cap_exceeded"],
+  ["maximum_recommended_spend_usdc 0.005 alone", { maximum_recommended_spend_usdc: 0.005 }, "intel_recommended_cap_exceeded"],
+  ["recommended_cap_usdc 0.005 alone (the approval's own rule, as before)", { recommended_cap_usdc: 0.005 }, "twzrd_over_recommended_cap_0.01_gt_0.005"],
+  ["maximum_recommended_spend_usdc exactly 0.01", { maximum_recommended_spend_usdc: 0.01 }, null],
+  ["no cap on an allow card", {}, null],
+]) {
+  await t(`T27i allow card, amount 0.01 USDC, ${label} → ${reason ?? "passes"}`, async () => {
+    const counter = { intel: 0 };
+    const { resp, err } = await runGated(header402([offer(CLEAN_PAYTO, { amount: "10000" })]), counter, {
+      fetch: makeCapIntel(counter, cardFields),
+    });
+    assert(counter.intel >= 1, `intel must be asked, got ${counter.intel}`);
+    if (reason) {
+      assert(err instanceof TwzrdPaymentBlockedError, `expected block, got ${err}`);
+      assert(err.message.includes(reason), `reason: ${err.message}`);
+    } else {
+      assert(err === null, `must pass, got ${err?.message}`);
+      assert(resp?.status === 402, `402 returned to the payer, got ${resp?.status}`);
+    }
+  });
+}
 
 // ---- gate 0.20.0: the operator halt files stop the 402 wrap too ----
 for (const [label, file, body, reason] of [

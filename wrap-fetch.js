@@ -8,8 +8,8 @@
  * attach a payment / invoke a signer. Non-402 responses pass through with no intel
  * call.
  *
- * Public 0.29.0 APIs used here: priceUsdcFromAmountMicro, requirementAsset,
- * resolveConfig, resolveRequirementFields, twzrdApprovePayment.
+ * Public 0.29.0 APIs used here: isUsdcRequirement, priceUsdcFromAmountMicro, requirementAsset,
+ * resolveConfig, resolveRequirementFields, toMicroUsd, twzrdApprovePayment.
  * resolveRequirementFields reports `conflict` (amount_field_conflict,
  * amount_malformed, payto_field_conflict) and leaves the field undefined; that is
  * refused here, never resolved by precedence. The gate's paymentRequiredFromResponse
@@ -18,10 +18,12 @@
  * beforePayment seat, not this wrap.
  */
 import {
+  isUsdcRequirement,
   priceUsdcFromAmountMicro,
   requirementAsset,
   resolveConfig,
   resolveRequirementFields,
+  toMicroUsd,
   twzrdApprovePayment,
 } from "twzrd-x402-gate";
 
@@ -170,6 +172,17 @@ export function wrapFetchWithTwzrdPreflight(innerFetch, opts = {}) {
           reason: approval.reason,
           verdict: approval.verdict ?? "block",
         });
+      }
+      // Intel's spend ceiling binds an approved USDC offer too (gate 0.28.0; the gate's own
+      // wrapper runs this in firstRefusedOffer, which is not a package export): an amount above
+      // the card's maximum_recommended_spend_usdc, else its recommended_cap_usdc, is refused,
+      // compared in exact base units. As in the gate, a cap toMicroUsd cannot read throws.
+      if (isUsdcRequirement(offer) && f.amount !== undefined && /^\d+$/.test(f.amount)) {
+        const card = approval.card ?? {};
+        const cap = card.maximum_recommended_spend_usdc ?? card.recommended_cap_usdc;
+        if (typeof cap === "number" && Number.isFinite(cap) && cap >= 0 && BigInt(f.amount) > toMicroUsd(String(cap))) {
+          refuseAndThrow({ payTo: f.payTo ?? null, url, reason: "intel_recommended_cap_exceeded" });
+        }
       }
     }
     return resp;

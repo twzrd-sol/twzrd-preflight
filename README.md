@@ -31,9 +31,17 @@ before intel is asked unless noted:
 - `auth_capture_refused`: an offer with the `auth-capture` scheme, on any network (gate 0.24.0).
 - `svm_upto_refused`: an `upto` offer on Solana (gate 0.24.0).
 - `gateway_verifying_contract_refused`, `gateway_version_refused`, `gateway_timeout_refused`: a
-  Circle Gateway batching offer (`extra.name: "GatewayWalletBatched"`) that names a contract other
-  than Gateway's wallet contracts, a version other than `"1"` or `"2"`, or a timeout above 8 days
-  (gate 0.26.0).
+  Circle Gateway batching offer (`extra.name: "GatewayWalletBatched"`) whose `verifyingContract` is
+  not one of Gateway's wallet contracts, whose `version` is set to anything but `"1"` or `"2"` (a
+  missing version reads as `"1"`), or whose `maxTimeoutSeconds` is negative, not an integer, or
+  above 8 days (gate 0.26.0).
+- `intel_recommended_cap_exceeded`: a USDC offer whose amount is above the card's
+  `maximum_recommended_spend_usdc`, even when intel's decision is `allow` (gate 0.28.0, in the offer
+  loop of the gate's own wrapper). Decided after preflight, compared in exact base units. An amount
+  above `recommended_cap_usdc` was already refused by the approval itself
+  (`twzrd_over_recommended_cap_<price>_gt_<cap>`) and still is. The gate does this in
+  `firstRefusedOffer`, which is not a package export, so the wrap runs the same check with the
+  gate's `isUsdcRequirement` and `toMicroUsd`.
 - `network_malformed` now also covers an `eip155:` id whose chain reference is not a plain
   decimal (`eip155:08453`, `eip155:0x2105`) (gate 0.25.1).
 - On a network TWZRD does not score (Arc, Base Sepolia, Polygon and others), in the default
@@ -48,8 +56,9 @@ before intel is asked unless noted:
     default `failMode: "closed"` (gate 0.25.1). This one is decided after the card is asked.
     `failMode: "open"` keeps the allow.
 
-Tests T27e to T27h cover each item; each new refusal test fails when the plugin runs on gate
-0.20.2, and the header tests fail on the 0.5.1 decoder. A well-formed offer on a scored network
+Tests T27e to T27i cover each item. Each gate refusal test fails when the plugin runs on gate
+0.20.2, the header tests fail on the 0.5.1 decoder, and the cap tests fail without the wrap's cap
+check. A well-formed offer on a scored network
 is decided as before.
 
 The tool-call hook's decisions do not change: `fetchMerchantCard` and `applyWashFlaggedPolicy` are
@@ -65,7 +74,8 @@ The other gate changes in the range do not change what this plugin decides:
 - 0.22.0: the bound-transaction instruction allowlist (`requireOfferBinding`) and the
   `requireLogInclusion` receipt check. This plugin sets neither option.
 - 0.22.1: route templates in discovery, directory rows and `onWarnUpsell`. Not called or set.
-- 0.23.0, 0.24.0 (other than the two schemes above), 0.27.0, 0.28.0 and 0.28.1: spend ledgers,
+- 0.23.0, 0.24.0 (other than the two schemes above), 0.27.0, 0.28.0 (other than the cap above)
+  and 0.28.1: spend ledgers,
   `createTwzrdPolicyFetch`, `createTwzrdPayingFetch` and its fallback route, EVM recipient case,
   bound transactions, `createBuyerFetch`, `createGuardedX402Fetch` and MPP spend accounting. This
   plugin calls none of them.
