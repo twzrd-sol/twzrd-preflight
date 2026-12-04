@@ -2,7 +2,7 @@
 
 Releases go through `.github/workflows/publish.yml`, started by hand on `main`.
 It needs no one-time code per release: it publishes with npm Trusted Publishing
-(OIDC), so no npm token is stored anywhere.
+(OIDC), so no npm token needs to be stored anywhere.
 
 Two jobs. `build` has no OIDC right: it checks the request, packs the tarball and
 uploads it before any dependency or test code runs, then installs and tests.

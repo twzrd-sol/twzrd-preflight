@@ -92,6 +92,15 @@ const JOBS = jobs();
 // with a reviewed change to that file.
 const PUBLISH_YML_SHA256 = "0d28b61ede5328e2b5ede0ce3f91d25da490ec2a79467346682532e69b783813";
 
+test("no other workflow can reach the publish environment, OIDC or a secret", () => {
+  const dir = path.dirname(FILE);
+  const others = fs.readdirSync(dir).filter((f) => f !== "publish.yml");
+  for (const name of others) {
+    const text = fs.readFileSync(path.join(dir, name), "utf8");
+    assert.doesNotMatch(text, /id-token|npm-publish|secrets|npm\s+publish|environment\s*:/, name);
+  }
+});
+
 test("publish.yml is byte for byte the reviewed file", () => {
   const got = createHash("sha256").update(fs.readFileSync(FILE)).digest("hex");
   assert.equal(got, PUBLISH_YML_SHA256, "publish.yml changed: have the change reviewed, then update PUBLISH_YML_SHA256 in the same commit");
