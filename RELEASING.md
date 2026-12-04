@@ -38,8 +38,11 @@ integrity is the one `build` recorded before the tests.
    GitHub Actions, with organization `twzrd-sol`, repository `twzrd-preflight`,
    workflow `publish.yml`, environment `npm-publish`.
 
-No repository-level `NPM_TOKEN` should exist: one would be readable from any branch.
-A token is only a fallback, and if used it belongs in the `npm-publish` environment.
+No repository-level or organization-level `NPM_TOKEN` should exist: one would be
+readable from any branch, and the publish job would quietly use it instead of OIDC
+(`secrets.NPM_TOKEN` falls back from the environment to the repository to the
+organization). A token is only a fallback, and if used it belongs in the
+`npm-publish` environment.
 
 ## Each release
 
@@ -62,6 +65,9 @@ A token is only a fallback, and if used it belongs in the `npm-publish` environm
 
    It does not depend on gzip, so it is the same for one set of files whichever
    npm packed them. The job prints it for every run.
+
+`test/publish-workflow.test.mjs` pins the exact bytes of `publish.yml`: a change
+to the workflow has to update `PUBLISH_YML_SHA256` in the same commit, after review.
 
 The workflow refuses: a ref other than `main`, an `npm-publish` environment that
 allows anything but `main`, a version or commit that differs

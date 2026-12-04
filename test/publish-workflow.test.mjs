@@ -5,7 +5,13 @@
 // script is expanded before the shell parses it, so a version such as
 // 1.2.3$(command) would run). No YAML parser: the checks read lines, which is
 // enough for the shapes this file uses, and they fail closed on other shapes.
+//
+// A line reader cannot see every YAML spelling, so the first test also pins
+// the file's exact bytes. Changing publish.yml means changing PUBLISH_YML_SHA256
+// below in the same commit, which puts the edit in front of a reviewer; the
+// other tests are the rules that edit must still keep.
 import { test } from "node:test";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -81,6 +87,37 @@ function jobs() {
 }
 
 const JOBS = jobs();
+
+// sha256 of .github/workflows/publish.yml as reviewed. Update it only together
+// with a reviewed change to that file.
+const PUBLISH_YML_SHA256 = "0d28b61ede5328e2b5ede0ce3f91d25da490ec2a79467346682532e69b783813";
+
+test("publish.yml is byte for byte the reviewed file", () => {
+  const got = createHash("sha256").update(fs.readFileSync(FILE)).digest("hex");
+  assert.equal(got, PUBLISH_YML_SHA256, "publish.yml changed: have the change reviewed, then update PUBLISH_YML_SHA256 in the same commit");
+});
+
+test("no quoted keys, anchors, aliases, tags or merge keys outside shell scripts", () => {
+  const shell = runBodyIndexes();
+  for (const [i, line] of LINES.entries()) {
+    if (shell.has(i) || isComment(line) || line.trim() === "") continue;
+    assert.doesNotMatch(line, /^\s*(- )?["'?<&*!]/, "unsupported YAML key form: " + line.trim());
+    assert.doesNotMatch(line, /:\s+[&*!]/, "anchor, alias or tag: " + line.trim());
+    assert.match(line, /^\s*(- )?[A-Za-z_][\w-]*:( |$)/, "not a plain key line: " + line.trim());
+  }
+});
+
+test("the top-level env holds the package name and the three inputs, and no secret", () => {
+  const start = LINES.indexOf("env:");
+  assert.notEqual(start, -1);
+  assert.deepEqual(blockAfter(start, 0).map((l) => l.trim()), [
+    "PACKAGE: twzrd-preflight",
+    "EXPECTED_VERSION: ${{ inputs.expected_version }}",
+    "EXPECTED_COMMIT: ${{ inputs.expected_commit }}",
+    "EXPECTED_CONTENT_SHA256: ${{ inputs.expected_content_sha256 }}",
+  ]);
+  assert.equal(LINES.filter((l) => /^env\s*:/.test(l)).length, 1);
+});
 const allRunLines = () => runScripts(LINES).flat();
 
 test("the workflow is dispatched by hand and by nothing else", () => {
@@ -206,6 +243,29 @@ test("every expression sits in a plain key: value line, never in a flow mapping 
       assert.doesNotMatch(line, /^\s+(- )?run:/, "expression in a run key: " + line.trim());
     }
   }
+});
+
+test("the publish job runs exactly the reviewed steps, and publishes only the checked tarball", () => {
+  const steps = JOBS.get("publish").filter((l) => /^      - /.test(l)).map((l) => l.trim().replace(/@[0-9a-f]{40}.*$/, ""));
+  assert.deepEqual(steps, [
+    "- name: Refuse unless dispatched from main",
+    "- uses: actions/setup-node",
+    "- name: Refuse unless npm can publish with OIDC",
+    "- name: Decide publish auth",
+    "- uses: actions/download-artifact",
+    "- name: Refuse unless the tarball is the one build packed before its tests",
+    "- name: Refuse if the version appeared on npm meanwhile",
+    "- name: Publish with token",
+    "- name: Publish with OIDC trusted publishing",
+    "- name: Verify against the live registry",
+  ]);
+  const tgz = LINES.filter((l) => /^\s+TGZ:/.test(l)).map((l) => l.trim());
+  assert.deepEqual(tgz, ["TGZ: ${{ steps.tarball.outputs.tgz }}", "TGZ: ${{ steps.tarball.outputs.tgz }}"]);
+  assert.doesNotMatch(TEXT, /NODE_OPTIONS/);
+  // The OIDC step reads NPM_CONFIG_USERCONFIG; nothing may set an npm or node setting through
+  // env, except NODE_AUTH_TOKEN (pinned by the secrets test).
+  assert.doesNotMatch(TEXT, /^\s+(NPM_CONFIG_|npm_config_|NODE_(?!AUTH_TOKEN:))\w*:/m);
+  for (const [name, lines] of JOBS) assert.ok(!lines.includes("    env:"), name + " has no job-level env");
 });
 
 test("no repository, dependency or test code runs in the publish job", () => {
