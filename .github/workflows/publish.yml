@@ -1,0 +1,234 @@
+name: Publish twzrd-preflight to npm
+
+# workflow_dispatch ONLY, modelled on twzrd-trust's publish-mandate.yml: a
+# publish credential must never be reachable from an untrusted PR. A human
+# presses the button and types the version and the commit they expect to ship.
+#
+# Why this exists: npm requires a one-time code for every write from the
+# operator's own login, so a release waited on a phone. This job publishes
+# with npm Trusted Publishing (OIDC): no token is stored anywhere and no code
+# is typed per release. It works once this workflow is added as the trusted
+# publisher of twzrd-preflight on npmjs.com (repository twzrd-sol/twzrd-preflight,
+# workflow publish.yml, environment npm-publish). Until then the OIDC publish
+# fails at the publish step, after every check, and nothing is published.
+# A granular token stored as NPM_TOKEN in the npm-publish environment (never
+# at repository level) is the fallback and is used when it is set.
+#
+# What ships is the tarball this job packed and checked: the same file is
+# published, and the registry's integrity must equal it afterwards.
+#
+# Permissions: contents: read (nothing is tagged or pushed);
+# id-token: write (npm provenance and OIDC). Guarded by
+# test/publish-workflow.test.mjs.
+on:
+  workflow_dispatch:
+    inputs:
+      expected_version:
+        description: 'package.json version this run must match (MAJOR.MINOR.PATCH; refuses on any other)'
+        required: true
+      expected_commit:
+        description: 'Full 40-character commit SHA on main this run must be at (refuses on any other)'
+        required: true
+      expected_content_sha256:
+        description: 'Optional: content digest of a tarball reviewed elsewhere (printed by this job; see RELEASING.md). Refuses on any other.'
+        required: false
+        default: ''
+
+concurrency:
+  group: publish-twzrd-preflight
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Main only, enforced by GitHub: the npm-publish environment's deployment
+    # policy allows refs/heads/main and nothing else, so a run dispatched on any
+    # other branch never starts and never sees NPM_TOKEN or an OIDC token.
+    environment: npm-publish
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PACKAGE: twzrd-preflight
+      EXPECTED_VERSION: ${{ inputs.expected_version }}
+      EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+      EXPECTED_CONTENT_SHA256: ${{ inputs.expected_content_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Refuse unless dispatched from main
+        # Second line of defence if the environment policy is ever loosened.
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::publishes from main only, got $GITHUB_REF -- refusing."
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          # 24: the openclaw dev dependency (tests T10c and T10e) needs Node >=24.16,
+          # and its bundled npm 11 can publish with OIDC.
+          node-version: 24
+          cache: npm
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Refuse unless npm can publish with OIDC
+        run: |
+          NPM_VERSION=$(npm --version)
+          if ! node -e 'const [a,b,c]=process.argv[1].split(".").map(Number); process.exit(a>11||(a===11&&(b>5||(b===5&&c>=1)))?0:1)' "$NPM_VERSION"; then
+            echo "::error::npm $NPM_VERSION is older than 11.5.1, which trusted publishing needs -- refusing."
+            exit 1
+          fi
+          echo "npm $NPM_VERSION"
+
+      - name: Decide publish auth
+        id: auth
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "${NODE_AUTH_TOKEN}" ]; then
+            echo "mode=token" >> "$GITHUB_OUTPUT"
+            echo "Using the npm-publish environment's NPM_TOKEN"
+          else
+            echo "mode=oidc" >> "$GITHUB_OUTPUT"
+            echo "::notice::NPM_TOKEN is empty; publishing with npm Trusted Publishing (OIDC)."
+          fi
+
+      - name: Refuse unless name, version and commit match the request
+        run: |
+          if ! printf '%s' "$EXPECTED_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::expected_version is not MAJOR.MINOR.PATCH -- refusing."
+            exit 1
+          fi
+          if ! printf '%s' "$EXPECTED_COMMIT" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::expected_commit is not a full 40-character SHA -- refusing."
+            exit 1
+          fi
+          if [ -n "$EXPECTED_CONTENT_SHA256" ] && ! printf '%s' "$EXPECTED_CONTENT_SHA256" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "::error::expected_content_sha256 is not 64 lowercase hex characters -- refusing."
+            exit 1
+          fi
+          NAME=$(node -p "require('./package.json').name")
+          ACTUAL=$(node -p "require('./package.json').version")
+          COMMIT=$(git rev-parse HEAD)
+          if [ "$NAME" != "$PACKAGE" ]; then
+            echo "::error::package.json names $NAME, not $PACKAGE -- refusing."
+            exit 1
+          fi
+          if [ "$ACTUAL" != "$EXPECTED_VERSION" ]; then
+            echo "::error::package.json is $ACTUAL, you confirmed $EXPECTED_VERSION -- refusing."
+            exit 1
+          fi
+          if [ "$COMMIT" != "$EXPECTED_COMMIT" ]; then
+            echo "::error::checked out $COMMIT, you confirmed $EXPECTED_COMMIT -- refusing."
+            exit 1
+          fi
+          echo "Confirmed: $NAME@$ACTUAL at $COMMIT"
+
+      - name: Refuse a version the registry already has, or one below latest
+        run: |
+          LIVE="$(npm view "${PACKAGE}@${EXPECTED_VERSION}" version 2>/dev/null || true)"
+          if [ -n "$LIVE" ]; then
+            echo "::error::$PACKAGE@$LIVE is already on npm -- bump the version instead."
+            exit 1
+          fi
+          LATEST="$(npm view "$PACKAGE" dist-tags.latest 2>/dev/null || true)"
+          if [ -n "$LATEST" ] && ! node -e '
+            const p = (v) => v.split(".").map(Number);
+            const [a, b] = [p(process.argv[1]), p(process.argv[2])];
+            for (let i = 0; i < 3; i++) { if (a[i] !== b[i]) process.exit(a[i] > b[i] ? 0 : 1); }
+            process.exit(1);
+          ' "$EXPECTED_VERSION" "$LATEST"; then
+            echo "::error::latest is $LATEST; publishing $EXPECTED_VERSION would move latest backwards -- refusing."
+            exit 1
+          fi
+          echo "latest on npm: ${LATEST:-none}"
+
+      - name: Install dependencies (lockfile, no install scripts)
+        run: npm ci --ignore-scripts
+
+      - name: Test
+        run: npm test
+
+      - name: Pack, and refuse a tarball with other files than package.json lists
+        id: pack
+        run: |
+          mkdir -p "$RUNNER_TEMP/pack"
+          npm pack --json --pack-destination "$RUNNER_TEMP/pack" > "$RUNNER_TEMP/pack.json"
+          TGZ="$RUNNER_TEMP/pack/$(node -p "require(process.argv[1])[0].filename" "$RUNNER_TEMP/pack.json")"
+          INTEGRITY=$(node -p "require(process.argv[1])[0].integrity" "$RUNNER_TEMP/pack.json")
+          node -e '
+            const pkg = require("./package.json");
+            const got = require(process.argv[1])[0].files.map((f) => f.path).sort();
+            const want = [...new Set([...pkg.files, "package.json", "LICENSE"])].sort();
+            if (JSON.stringify(got) !== JSON.stringify(want)) {
+              console.error("::error::tarball holds " + JSON.stringify(got) + ", expected " + JSON.stringify(want) + " -- refusing.");
+              process.exit(1);
+            }
+          ' "$RUNNER_TEMP/pack.json"
+          rm -rf "$RUNNER_TEMP/unpacked" && mkdir -p "$RUNNER_TEMP/unpacked"
+          tar -xzf "$TGZ" -C "$RUNNER_TEMP/unpacked"
+          CONTENT=$(cd "$RUNNER_TEMP/unpacked/package" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+          echo "tarball:  $TGZ"
+          echo "sha1:     $(sha1sum "$TGZ" | cut -d' ' -f1)"
+          echo "integrity: $INTEGRITY"
+          echo "content sha256: $CONTENT"
+          if [ -n "$EXPECTED_CONTENT_SHA256" ] && [ "$CONTENT" != "$EXPECTED_CONTENT_SHA256" ]; then
+            echo "::error::packed content is $CONTENT, you confirmed $EXPECTED_CONTENT_SHA256 -- refusing."
+            exit 1
+          fi
+          echo "tgz=$TGZ" >> "$GITHUB_OUTPUT"
+          echo "integrity=$INTEGRITY" >> "$GITHUB_OUTPUT"
+
+      - name: Publish with token
+        if: steps.auth.outputs.mode == 'token'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          TGZ: ${{ steps.pack.outputs.tgz }}
+        run: npm publish "$TGZ" --access public --provenance --tag latest
+
+      - name: Publish with OIDC trusted publishing
+        if: steps.auth.outputs.mode == 'oidc'
+        env:
+          TGZ: ${{ steps.pack.outputs.tgz }}
+        run: |
+          # setup-node writes _authToken=${NODE_AUTH_TOKEN}; an empty expansion
+          # makes npm skip OIDC and die ENEEDAUTH (twzrd-trust publish.yml, run 34089898111).
+          NPMRC_PATH="${NPM_CONFIG_USERCONFIG:-$HOME/.npmrc}"
+          if [ -f "$NPMRC_PATH" ]; then
+            sed -i '/_authToken/d' "$NPMRC_PATH"
+          fi
+          if [ -f "$HOME/.npmrc" ] && [ "$HOME/.npmrc" != "$NPMRC_PATH" ]; then
+            sed -i '/_authToken/d' "$HOME/.npmrc"
+          fi
+          npm publish "$TGZ" --access public --provenance --tag latest
+
+      - name: Verify against the live registry
+        # The registry can take minutes to show a new version. Poll for up to
+        # about ten minutes, then require the published integrity to be the
+        # packed tarball's and latest to name this version.
+        env:
+          INTEGRITY: ${{ steps.pack.outputs.integrity }}
+        run: |
+          for _ in $(seq 1 40); do
+            GOT="$(npm view "${PACKAGE}@${EXPECTED_VERSION}" dist.integrity --prefer-online 2>/dev/null || true)"
+            if [ -n "$GOT" ]; then break; fi
+            sleep 15
+          done
+          if [ -z "$GOT" ]; then
+            echo "::error::$PACKAGE@$EXPECTED_VERSION is not visible on the registry after about ten minutes."
+            exit 1
+          fi
+          if [ "$GOT" != "$INTEGRITY" ]; then
+            echo "::error::registry integrity $GOT is not the packed tarball's $INTEGRITY."
+            exit 1
+          fi
+          LATEST="$(npm view "$PACKAGE" dist-tags.latest --prefer-online)"
+          if [ "$LATEST" != "$EXPECTED_VERSION" ]; then
+            echo "::error::latest is $LATEST, not $EXPECTED_VERSION."
+            exit 1
+          fi
+          echo "Live: $PACKAGE@$EXPECTED_VERSION, integrity matches the packed tarball, latest = $LATEST"
