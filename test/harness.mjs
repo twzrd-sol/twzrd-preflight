@@ -1220,6 +1220,116 @@ await t("T27l key order inside extra does not split one offer", async () => {
   assert(counter.preflightSellers.length === 1, `one approval expected, intel saw ${JSON.stringify(counter.preflightSellers)}`);
 });
 
+// ---- the offer key's fallback, conflict column, bounds and plain-data checks (0.7.0 review) ----
+/** 402 carrying `accepts` in a JSON body only (no PAYMENT-REQUIRED header). */
+function body402(accepts) {
+  return async () =>
+    new Response(JSON.stringify({ x402Version: 2, accepts }), {
+      status: 402,
+      headers: { "content-type": "application/json" },
+    });
+}
+
+/**
+ * A Response-like 402 whose json() hands back `accepts` as built, not parsed from text. A 402
+ * parsed from text is always plain data; a fetch that returns objects like this reaches the key's
+ * other checks.
+ */
+function like402(accepts) {
+  return async () => ({
+    status: 402,
+    headers: new Headers(),
+    clone: () => ({ json: async () => ({ x402Version: 2, accepts }) }),
+  });
+}
+
+/** k nested objects, the outermost being `extra` itself. */
+const nest = (k) => (k <= 1 ? { leaf: 1 } : { d: nest(k - 1) });
+
+/** Approvals a 402 listing `entries` gets: one per distinct offer. The 402 must pass. */
+async function approvalsFor(entries, make = body402) {
+  const counter = { intel: 0, preflightSellers: [] };
+  const { err } = await runGated(make(entries), counter);
+  assert(err === null, `expected a pass, got ${err?.message}`);
+  return counter.preflightSellers.length;
+}
+
+await t("T27l an extra too deep to key matches nothing: a Permit2 Gateway sibling behind an EIP-3009 one is still capped", async () => {
+  // Both extras are 33 objects deep, so neither keys as plain data. Were every such extra keyed to
+  // one shared fallback, the Permit2 sibling (three days, capped) would be one offer with the first.
+  const gateway = (extra) => offer(EVM_PAYTO, {
+    network: "eip155:8453",
+    asset: BASE_USDC,
+    maxTimeoutSeconds: 3 * 24 * 3600,
+    extra: { name: "GatewayWalletBatched", verifyingContract: "0x77777777dcc4d5a8b6e418fd04d8997ef11000ee", version: "1", deep: nest(32), ...extra },
+  });
+  const counter = { intel: 0, preflightSellers: [] };
+  const { err } = await runGated(header402([gateway({}), gateway({ assetTransferMethod: "permit2" })]), counter, { failMode: "open" });
+  assert(err?.message?.includes("max_validity_window_refused"), `expected the Permit2 sibling capped, got ${err?.message}`);
+  assert(counter.preflightSellers.length === 1, `the EIP-3009 entry is approved first: ${JSON.stringify(counter.preflightSellers)}`);
+});
+
+await t("T27l a sibling that only adds a conflicting pay_to or maxAmountRequired is its own offer, and is refused", async () => {
+  // Its recipient and amount key the same as the clean entry's, so only the conflict column keeps
+  // it apart; without it the sibling was one offer with the clean entry and never read.
+  for (const [extra, reason] of [
+    [{ pay_to: DIRTY_PAYTO }, "payto_field_conflict"],
+    [{ maxAmountRequired: "5000000" }, "amount_field_conflict"],
+  ]) {
+    const counter = { intel: 0, preflightSellers: [] };
+    const { err } = await runGated(header402([offer(CLEAN_PAYTO), offer(CLEAN_PAYTO, extra)]), counter, { failMode: "open" });
+    assert(err?.message?.includes(reason), `${reason}: got ${err?.message}`);
+  }
+});
+
+await t("T27l the key's bounds: up to 32 levels, a 10,000-entry array, 100,000 values and 1,000,000 characters an extra keys as plain data; one past, two copies never match", async () => {
+  const flat = (n) => Object.fromEntries(Array.from({ length: n }, (_, i) => ["k" + i, 0]));
+  for (const [label, under, over] of [
+    ["depth", () => nest(32), () => nest(33)],
+    ["array length", () => ({ list: Array(10_000).fill(0) }), () => ({ list: Array(10_001).fill(0) })],
+    ["values", () => flat(99_999), () => flat(100_000)], // the extra itself is one value
+    ["string characters", () => ({ n: "x".repeat(999_999) }), () => ({ n: "x".repeat(1_000_000) })], // "n" is one
+    ["property-name characters", () => ({ ["k".repeat(1_000_000)]: 1 }), () => ({ ["k".repeat(1_000_001)]: 1 })],
+  ]) {
+    const at = await approvalsFor([offer(CLEAN_PAYTO, { extra: under() }), offer(CLEAN_PAYTO, { extra: under() })]);
+    assert(at === 1, `${label}: at the bound two copies are one offer, got ${at} approvals`);
+    const past = await approvalsFor([offer(CLEAN_PAYTO, { extra: over() }), offer(CLEAN_PAYTO, { extra: over() })]);
+    assert(past === 2, `${label}: one past the bound two copies never match, got ${past} approvals`);
+  }
+  const counter = { intel: 0, preflightSellers: [] };
+  const { err } = await runGated(body402(Array.from({ length: 9 }, () => offer(CLEAN_PAYTO, { extra: nest(33) }))), counter);
+  assert(err?.message?.includes("too_many_payment_options") && counter.intel === 0, `nine copies past the depth bound: ${err?.message}`);
+});
+
+await t("T27l an extra that is not plain data matches nothing; a null-prototype one still matches and a non-enumerable field counts (Response-like json())", async () => {
+  class Extra {
+    name = "USD Coin";
+  }
+  const opaque = [
+    ["getter", () => Object.defineProperty({ name: "USD Coin" }, "assetTransferMethod", { get: () => "permit2", enumerable: true })],
+    ["class instance", () => new Extra()],
+    ["toJSON method", () => ({ name: "USD Coin", toJSON: () => ({ name: "USD Coin" }) })],
+    ["array with a hole", () => ({ list: [1, , 3] })],
+    ["array with a named property", () => ({ list: Object.assign([1, 2, 3], { assetTransferMethod: "permit2" }) })],
+    ["cycle", () => { const e = { name: "USD Coin" }; e.self = e; return e; }],
+    ["BigInt", () => ({ amount: 10n })],
+    ["Proxy whose ownKeys trap throws", () => new Proxy({ name: "USD Coin" }, { ownKeys() { throw new Error("trap"); } })],
+  ];
+  for (const [label, extraOf] of opaque) {
+    const n = await approvalsFor([offer(CLEAN_PAYTO, { extra: extraOf() }), offer(CLEAN_PAYTO, { extra: extraOf() })], like402);
+    assert(n === 2, `${label}: two copies must never match, got ${n} approvals`);
+  }
+  const plain = () => ({ name: "USD Coin" });
+  const bare = Object.assign(Object.create(null), plain());
+  let n = await approvalsFor([offer(CLEAN_PAYTO, { extra: plain() }), offer(CLEAN_PAYTO, { extra: bare })], like402);
+  assert(n === 1, `a null-prototype extra is plain data, got ${n} approvals`);
+  const hidden = Object.defineProperty(plain(), "assetTransferMethod", { value: "permit2", enumerable: false });
+  n = await approvalsFor([offer(CLEAN_PAYTO, { extra: plain() }), offer(CLEAN_PAYTO, { extra: hidden })], like402);
+  assert(n === 2, `a non-enumerable field counts, got ${n} approvals`);
+  n = await approvalsFor([offer(CLEAN_PAYTO, { extra: { list: [1, undefined, 3] } }), offer(CLEAN_PAYTO, { extra: { list: [1, undefined, 3] } })], like402);
+  assert(n === 1, `a dense array holding undefined keys as one offer, got ${n} approvals`);
+});
+
 // ---- gate 0.28.0: Intel's spend ceiling binds an approved USDC offer (the gate's wrapper) ----
 /** Preflight answers allow with `cardFields`; the merchant card has full coverage. */
 function makeCapIntel(counter, cardFields) {

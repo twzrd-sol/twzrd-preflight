@@ -27,7 +27,7 @@
       "refuseWashUnknown": {
         "type": "boolean",
         "default": true,
-        "description": "Tool-call hook: refuse a payTo whose merchant_card does not show full, fresh wash coverage (wash_flagged not a boolean, wash_stale, ring_evaluated false, confidence other than full, or no card). Read only while refuseWashFlagged is on. wrapFetchWithTwzrdPreflight takes the same option; unset, it follows twzrd-x402-gate 0.29.0 (TWZRD_REFUSE_WASH_UNKNOWN, else on). Opt out with false."
+        "description": "Tool-call hook: refuse a payTo whose merchant_card does not show full, fresh wash coverage (wash_flagged not a boolean, wash_stale, ring_evaluated false, confidence other than full, or no card). Read only while refuseWashFlagged is on. wrapFetchWithTwzrdPreflight takes the same option; unset, it follows the gate's default (TWZRD_REFUSE_WASH_UNKNOWN, else on; since twzrd-x402-gate 0.29.0). Opt out with false."
       },
       "refuseUncappedWarn": {
         "type": "boolean",

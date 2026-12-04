@@ -53,15 +53,23 @@ refused after the upgrade. Raise `maxValidityWindowSeconds` only for windows you
 Tests T27k and T27l cover each item. The T27k refusal tests fail on 0.6.0, which hands those
 offers on. The T27l tests fail if the offer key leaves out the scheme, `maxTimeoutSeconds`,
 `extra` or the network as written, reads 60 and `"60"` or 0 and -0 as one window, or does not sort
-the keys inside `extra`. Three T27g cases, T27h and T29 now give their EVM offers a 60 s window, so
-each still reaches the refusal it tests.
+the keys inside `extra`. They also fail if the key leaves out the field-conflict column, keys
+all `extra` values past a bound to one shared fallback, moves a bound (32 levels, a 10,000-entry
+array, 100,000 values, 1,000,000 characters), or reads a getter, a class instance, a `toJSON`
+method, a BigInt or an array with a hole or a named property as plain data, lets a throwing Proxy
+trap escape, or skips a non-enumerable field. A 402 parsed from text is always plain data, so
+those last cases use a fetch whose Response-like `json()` returns built objects. Three T27g
+cases, T27h and T29 now give their EVM offers a 60 s window, so each still reaches the refusal it
+tests.
 
 The tool-call hook's decisions do not change. It gates a call that names a seller and a price and
 never sees an offer's `maxTimeoutSeconds`, so the window cap does not apply to it: a payment tool
 that signs from a 402 belongs behind the 402 wrap or one of the gate's guarded entries.
 `fetchMerchantCard`, `applyWashFlaggedPolicy` and the four rules the hook copies are unchanged
-from 0.29.0 to 0.30.0 (their built files are identical). It still agrees with the gate on all 17
-shared guard vectors; the vendored fixture is unchanged.
+from 0.29.0 to 0.30.0. Their function bodies are identical, and so are the files holding them,
+except `wash-default.js`, where only the gate's own payment hook changed (it now applies the
+cap). It still agrees with the gate on all 17 shared guard vectors; the vendored fixture is
+unchanged.
 
 The other gate 0.30.0 changes do not change what this plugin decides: the same cap in
 `createGuardedX402Fetch`, `createBuyerFetch`, `safeFetch`, `withTwzrdGuard`,
