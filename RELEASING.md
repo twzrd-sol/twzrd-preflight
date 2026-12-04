@@ -4,6 +4,12 @@ Releases go through `.github/workflows/publish.yml`, started by hand on `main`.
 It needs no one-time code per release: it publishes with npm Trusted Publishing
 (OIDC), so no npm token is stored anywhere.
 
+Two jobs. `build` has no OIDC right: it checks the request, packs the tarball and
+uploads it before any dependency or test code runs, then installs and tests.
+`publish` runs after `build` passed, in the `npm-publish` environment, runs no
+repository or dependency code, and publishes the uploaded tarball only if its
+integrity is the one `build` recorded before the tests.
+
 ## One-time setup (the maintainer, once)
 
 1. Create the `npm-publish` environment, limited to `main`:
@@ -17,7 +23,15 @@ It needs no one-time code per release: it publishes with npm Trusted Publishing
    gh api repos/twzrd-sol/twzrd-preflight/environments/npm-publish/deployment-branch-policies --jq '.branch_policies[].name'
    ```
 
-   The last line must print `main` and nothing else.
+   The last line must print `main` and nothing else. Do this before the first run:
+   `build` refuses unless the environment exists and allows `main` and nothing
+   else, because a run that reached `publish` first would create the environment
+   with no branch rule. That rule is the limit that also holds against a changed
+   copy of the workflow on another branch.
+
+   Optional: add a required reviewer to the environment (repository settings,
+   Environments, npm-publish). Each publish then waits for one approval click in
+   GitHub, which is not a one-time code.
 
 2. On npmjs.com, signed in as a maintainer of `twzrd-preflight` (this step asks
    for the account's second factor once): package settings, Trusted Publisher,
@@ -49,10 +63,11 @@ A token is only a fallback, and if used it belongs in the `npm-publish` environm
    It does not depend on gzip, so it is the same for one set of files whichever
    npm packed them. The job prints it for every run.
 
-The job refuses: a ref other than `main`, a version or commit that differs
+The workflow refuses: a ref other than `main`, an `npm-publish` environment that
+allows anything but `main`, a version or commit that differs
 from the ones typed, a version npm already has or one below `latest`, a
 tarball whose files differ from `package.json` `files`, and a content digest
 other than the one typed. It installs without running install scripts, runs
-`npm test`, publishes the tarball it packed with provenance, and then
-requires the registry's integrity to equal that tarball's and `latest` to
-name the new version.
+`npm test` in `build` only, publishes the tarball `build` packed with
+provenance, and then waits up to about ten minutes for the registry's integrity
+to equal that tarball's and for `latest` to name the new version.
