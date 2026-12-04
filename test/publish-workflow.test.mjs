@@ -26,7 +26,7 @@ const indentOf = (line) => line.length - line.trimStart().length;
 const isComment = (line) => line.trimStart().startsWith("#");
 const BLOCK_SCALAR = /^[|>]([+-]?[0-9]?|[0-9][+-])$/;
 const ALLOWED_PUBLISH = 'npm publish "$TGZ" --access public --provenance --tag latest';
-const ALLOWED_SECRET = "NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}";
+const ALLOWED_SECRET_LINE = "NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}";
 const MAIN_CHECK = 'if [ "$GITHUB_REF" != "refs/heads/main" ]; then';
 
 /** Lines of the block that starts at index start, up to the next line indented at most baseIndent. */
@@ -178,7 +178,7 @@ test("no expression of any kind is expanded inside a run script", () => {
 test("a secret is read only into NODE_AUTH_TOKEN, and only in the publish job", () => {
   for (const line of LINES) {
     if (isComment(line) || !/secrets|toJSON/i.test(line)) continue;
-    assert.equal(line.trim(), ALLOWED_SECRET, "secret use outside the allowed line: " + line.trim());
+    assert.equal(line.trim(), ALLOWED_SECRET_LINE, "secret use outside the allowed line: " + line.trim());
   }
   assert.doesNotMatch(JOBS.get("build").join("\n"), /secrets/);
 });
