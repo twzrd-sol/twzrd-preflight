@@ -1296,6 +1296,10 @@ await t("T27l the key's bounds: up to 32 levels, a 10,000-entry array, 100,000 v
     const past = await approvalsFor([offer(CLEAN_PAYTO, { extra: over() }), offer(CLEAN_PAYTO, { extra: over() })]);
     assert(past === 2, `${label}: one past the bound two copies never match, got ${past} approvals`);
   }
+  // Depth counts ancestors, not siblings: forty sibling objects three levels down still key as one offer.
+  const siblings = () => ({ a: { b: Object.fromEntries(Array.from({ length: 40 }, (_, i) => ["s" + i, { v: i }])) } });
+  const wide = await approvalsFor(Array.from({ length: 9 }, () => offer(CLEAN_PAYTO, { extra: siblings() })));
+  assert(wide === 1, `nine copies of an extra with forty sibling objects are one offer, got ${wide} approvals`);
   const counter = { intel: 0, preflightSellers: [] };
   const { err } = await runGated(body402(Array.from({ length: 9 }, () => offer(CLEAN_PAYTO, { extra: nest(33) }))), counter);
   assert(err?.message?.includes("too_many_payment_options") && counter.intel === 0, `nine copies past the depth bound: ${err?.message}`);
