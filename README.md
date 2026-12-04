@@ -51,8 +51,10 @@ A host that pays EVM sellers whose 402s carry no `maxTimeoutSeconds`, or a windo
 refused after the upgrade. Raise `maxValidityWindowSeconds` only for windows you knowingly accept.
 
 Tests T27k and T27l cover each item. The T27k refusal tests fail on 0.6.0, which hands those
-offers on, and the T27l counting test fails with the 0.6.0 offer key. Three T27g cases, T27h and
-T29 now give their EVM offers a 60 s window, so each still reaches the refusal it tests.
+offers on. The T27l tests fail if the offer key leaves out the scheme, `maxTimeoutSeconds`,
+`extra` or the network as written, reads 60 and `"60"` or 0 and -0 as one window, or does not sort
+the keys inside `extra`. Three T27g cases, T27h and T29 now give their EVM offers a 60 s window, so
+each still reaches the refusal it tests.
 
 The tool-call hook's decisions do not change. It gates a call that names a seller and a price and
 never sees an offer's `maxTimeoutSeconds`, so the window cap does not apply to it: a payment tool

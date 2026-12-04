@@ -1162,6 +1162,47 @@ await t("T27l entries that differ only in window or extra count separately towar
   assert(r.err?.message?.includes("too_many_payment_options") && counter.intel === 0, `extra: ${r.err?.message} intel ${counter.intel}`);
 });
 
+await t("T27l a sibling that differs only in scheme is checked on its own", async () => {
+  // A Gateway batch keeps its 8-day rule only under the scheme spelled exactly "exact". Keyed
+  // without the scheme, the "EXACT" sibling (three days, capped) was one offer with the first.
+  const gateway = (scheme) => offer(EVM_PAYTO, {
+    scheme,
+    network: "eip155:8453",
+    asset: BASE_USDC,
+    maxTimeoutSeconds: 3 * 24 * 3600,
+    extra: { name: "GatewayWalletBatched", verifyingContract: "0x77777777dcc4d5a8b6e418fd04d8997ef11000ee", version: "1" },
+  });
+  const counter = { intel: 0, preflightSellers: [] };
+  const { err } = await runGated(header402([gateway("exact"), gateway("EXACT")]), counter, { failMode: "open" });
+  assert(err?.message?.includes("max_validity_window_refused"), `expected the "EXACT" sibling capped, got ${err?.message}`);
+});
+
+await t("T27l the network is keyed as written: a sibling whose Solana reference differs only in case is capped", async () => {
+  // Lower-cased, the two networks are one key (0.29.0), so only the exempt mainnet entry was read.
+  const counter = { intel: 0, preflightSellers: [] };
+  const upper = offer(CLEAN_PAYTO, { network: "solana:5EYKT4USFV8P8NJDTREPY1VZQKQZKVDP" });
+  const { err } = await runGated(header402([offer(CLEAN_PAYTO), upper]), counter, { failMode: "open" });
+  assert(err?.message?.includes("max_validity_window_refused"), `expected the upper-case reference capped, got ${err?.message}`);
+  const five = [];
+  for (let i = 0; i < 5; i++) for (const network of ["eip155:8453", "EIP155:8453"]) five.push(offer(EVM_PAYTO, { network, asset: BASE_USDC, amount: String(1000 + i), maxTimeoutSeconds: 60 }));
+  const r = await runGated(header402(five), counter);
+  assert(r.err?.message?.includes("too_many_payment_options"), `network case: ${r.err?.message}`);
+});
+
+await t("T27l 60 and \"60\", and 0 and -0, are different windows for the 8-offer limit", async () => {
+  const counter = { intel: 0, preflightSellers: [] };
+  const typed = [];
+  for (let i = 0; i < 5; i++) for (const w of [60, "60"]) typed.push(offer(CLEAN_PAYTO, { amount: String(1000 + i), maxTimeoutSeconds: w }));
+  let r = await runGated(header402(typed), counter);
+  assert(r.err?.message?.includes("too_many_payment_options") && counter.intel === 0, `60 vs "60": ${r.err?.message}`);
+  // JSON.stringify writes -0 as 0, so the header text is written by hand; JSON.parse keeps -0.
+  const entries = [];
+  for (let i = 0; i < 5; i++) for (const w of ["0", "-0"]) entries.push(JSON.stringify(offer(CLEAN_PAYTO, { amount: String(1000 + i) })).replace(/}$/, `,"maxTimeoutSeconds":${w}}`));
+  const text = `{"x402Version":2,"accepts":[${entries.join(",")}]}`;
+  r = await runGated(header402([], Buffer.from(text).toString("base64")), counter);
+  assert(r.err?.message?.includes("too_many_payment_options") && counter.intel === 0, `0 vs -0: ${r.err?.message}`);
+});
+
 await t("T27l key order inside extra does not split one offer", async () => {
   // Nine spellings of one extra, keys in different orders: one offer, so not too_many.
   const keys = ["a", "b", "c", "d"];
