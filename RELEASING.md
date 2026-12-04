@@ -66,7 +66,8 @@ A token is only a fallback, and if used it belongs in the `npm-publish` environm
 The workflow refuses: a ref other than `main`, an `npm-publish` environment that
 allows anything but `main`, a version or commit that differs
 from the ones typed, a version npm already has or one below `latest`, a
-tarball whose files differ from `package.json` `files`, and a content digest
+tarball whose files differ from `package.json` `files` (plus `package.json` and
+`LICENSE`, which npm always adds), and a content digest
 other than the one typed. It installs without running install scripts, runs
 `npm test` in `build` only, publishes the tarball `build` packed with
 provenance, and then waits up to about ten minutes for the registry's integrity

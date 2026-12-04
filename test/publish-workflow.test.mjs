@@ -137,14 +137,75 @@ test("a secret is read only into NODE_AUTH_TOKEN, and only in the publish job", 
   assert.doesNotMatch(JOBS.get("build").join("\n"), /secrets/);
 });
 
-test("every action is pinned to a commit and every checkout drops its credentials", () => {
-  const uses = LINES.filter((l) => /^\s*(- )?uses:/.test(l));
-  assert.ok(uses.length >= 5);
-  for (const line of uses) assert.match(line, /uses: [\w.-]+\/[\w.-]+@[0-9a-f]{40}( # v\d+)?$/, line.trim());
-  const checkouts = LINES.filter((l) => /uses: actions\/checkout@/.test(l)).length;
-  assert.equal(checkouts, 1);
-  assert.equal(LINES.filter((l) => l.trim() === "persist-credentials: false").length, checkouts);
+test("each job uses only its listed actions, each pinned to a commit", () => {
+  const allowed = {
+    build: ["actions/checkout", "actions/setup-node", "actions/upload-artifact"],
+    publish: ["actions/setup-node", "actions/download-artifact"],
+  };
+  for (const [name, lines] of JOBS) {
+    const uses = lines.filter((l) => /\buses:/.test(l) && !isComment(l));
+    for (const line of uses) assert.match(line, /^\s+- uses: [\w.-]+\/[\w.-]+@[0-9a-f]{40}( # v\d+)?$/, line.trim());
+    const names = uses.map((l) => l.trim().slice("- uses: ".length).split("@")[0]);
+    assert.deepEqual(names, allowed[name], name);
+  }
   assert.doesNotMatch(TEXT, /^\s+cache:/m);
+});
+
+test("the checkout step itself drops its credentials", () => {
+  const at = LINES.findIndex((l) => /^\s+- uses: actions\/checkout@/.test(l));
+  const step = blockAfter(at, indentOf(LINES[at]));
+  assert.deepEqual(step.map((l) => l.trim()), ["with:", "persist-credentials: false"]);
+  assert.equal(LINES.filter((l) => l.includes("persist-credentials")).length, 1);
+});
+
+test("build uploads the packed tarball and publish downloads that artifact", () => {
+  const withOf = (re) => {
+    const at = LINES.findIndex((l) => re.test(l));
+    assert.notEqual(at, -1, String(re));
+    return blockAfter(at, indentOf(LINES[at])).map((l) => l.trim());
+  };
+  assert.deepEqual(withOf(/^\s+- uses: actions\/upload-artifact@/), ["with:", "name: tarball", "path: ${{ steps.pack.outputs.tgz }}", "if-no-files-found: error", "retention-days: 3"]);
+  assert.deepEqual(withOf(/^\s+- uses: actions\/download-artifact@/), ["with:", "name: tarball", "path: ${{ runner.temp }}/tarball"]);
+});
+
+test("no step can be skipped or turned into a warning", () => {
+  assert.doesNotMatch(TEXT, /continue-on-error/);
+  const stepIfs = LINES.filter((l) => /^\s+if:/.test(l) && indentOf(l) > 4).map((l) => l.trim());
+  assert.deepEqual(stepIfs, ["if: steps.auth.outputs.mode == 'token'", "if: steps.auth.outputs.mode == 'oidc'"]);
+  const jobIfs = LINES.filter((l) => /^\s+if:/.test(l) && indentOf(l) === 4).map((l) => l.trim());
+  assert.deepEqual(jobIfs, ["if: github.ref == 'refs/heads/main'", "if: github.ref == 'refs/heads/main'"]);
+});
+
+/** Indexes of the lines inside run block scripts (shell, not YAML). */
+function runBodyIndexes() {
+  const out = new Set();
+  for (let i = 0; i < LINES.length; i++) {
+    const m = LINES[i].match(/^(\s*)(- )?run:\s*(.*)$/);
+    if (!m || !BLOCK_SCALAR.test(m[3].trim())) continue;
+    const base = indentOf(LINES[i]) + (m[2] ? 2 : 0);
+    for (let j = i + 1; j < LINES.length; j++) {
+      if (LINES[j].trim() === "") continue;
+      if (indentOf(LINES[j]) <= base) break;
+      out.add(j);
+    }
+  }
+  return out;
+}
+
+test("every expression sits in a plain key: value line, never in a flow mapping or a run key", () => {
+  const shell = runBodyIndexes();
+  for (const [i, line] of LINES.entries()) {
+    if (isComment(line)) continue;
+    if (!shell.has(i)) {
+      assert.doesNotMatch(line, /^\s*-?\s*[{[]/, "flow collection: " + line.trim());
+      assert.doesNotMatch(line, /:\s+[{[]/, "flow collection: " + line.trim());
+    }
+    if (/\brun\s*:/.test(line)) assert.match(line, /^\s+(- )?run:/, "run outside a key position: " + line.trim());
+    if (line.includes("${{")) {
+      assert.match(line, /^\s+[\w-]+: [^{]*\$\{\{ [^}]+ \}\}[^{]*$/, "expression outside a key: value line: " + line.trim());
+      assert.doesNotMatch(line, /^\s+(- )?run:/, "expression in a run key: " + line.trim());
+    }
+  }
 });
 
 test("no repository, dependency or test code runs in the publish job", () => {

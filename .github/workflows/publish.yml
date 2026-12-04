@@ -188,13 +188,16 @@ jobs:
             echo "::error::packed content is $CONTENT, you confirmed $EXPECTED_CONTENT_SHA256 -- refusing."
             exit 1
           fi
-          echo "filename=$FILENAME" >> "$GITHUB_OUTPUT"
-          echo "integrity=$INTEGRITY" >> "$GITHUB_OUTPUT"
+          {
+            echo "filename=$FILENAME"
+            echo "tgz=$TGZ"
+            echo "integrity=$INTEGRITY"
+          } >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tarball
-          path: ${{ runner.temp }}/pack/${{ steps.pack.outputs.filename }}
+          path: ${{ steps.pack.outputs.tgz }}
           if-no-files-found: error
           retention-days: 3
 
