@@ -38,3 +38,5 @@ jobs:
       # Offline: intel is stubbed at fetch, and the run fails on any request it has no
       # recorded answer for. TWZRD_PREFLIGHT_LIVE is never set here.
       - run: npm test
+      # The publish workflow's guard (not part of npm test, so the package is unchanged).
+      - run: node --test test/publish-workflow.test.mjs
