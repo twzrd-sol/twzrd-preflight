@@ -1,24 +1,27 @@
 /**
  * HTTP 402 intercept for twzrd-preflight.
  *
- * Thin wrapper around twzrd-x402-gate@0.29.0 policy (a copy of the steps of the gate's
+ * Thin wrapper around twzrd-x402-gate@0.30.0 policy (a copy of the steps of the gate's
  * own wrapFetchWithTwzrdGate, with this plugin's refusal error and record): on 402, read
  * the requirements (v2 PAYMENT-REQUIRED header first, then the body) and approve EVERY
  * distinct accepts[] entry via preflight + merchant_card wash refuse. Denied 402s throw
  * before the caller can attach a payment / invoke a signer. Non-402 responses pass
  * through with no intel call.
  *
- * Public 0.29.0 APIs used here: isUsdcRequirement, priceUsdcFromAmountMicro, requirementAsset,
- * resolveConfig, resolveRequirementFields, toMicroUsd, twzrdApprovePayment, twzrdSentinelRefusal.
+ * Public 0.30.0 APIs used here: isUsdcRequirement, maxValidityWindowRefusal,
+ * priceUsdcFromAmountMicro, requirementAsset, resolveConfig, resolveRequirementFields, toMicroUsd,
+ * twzrdApprovePayment, twzrdSentinelRefusal.
  * resolveRequirementFields reports `conflict` (amount_field_conflict,
  * amount_malformed, payto_field_conflict) and leaves the field undefined; that is
  * refused here, never resolved by precedence. The gate's paymentRequiredFromResponse
- * and distinctOffers are not package exports, so their logic is mirrored below, and so is
- * the strict base64 reader the gate decodes the PAYMENT-REQUIRED header with (gate 0.22.0).
+ * and distinctOffers are not package exports, so their logic is mirrored below (distinctOffers
+ * with the 0.30.0 key), and so is the strict base64 reader the gate decodes the PAYMENT-REQUIRED
+ * header with (gate 0.22.0).
  * createTwzrdBeforePaymentHook is the PayAI beforePayment seat, not this wrap.
  */
 import {
   isUsdcRequirement,
+  maxValidityWindowRefusal,
   priceUsdcFromAmountMicro,
   requirementAsset,
   resolveConfig,
@@ -28,7 +31,7 @@ import {
   twzrdSentinelRefusal,
 } from "twzrd-x402-gate";
 
-/** Same limits and reason code as the gate's own wrappers (twzrd-x402-gate 0.29.0). */
+/** Same limits and reason code as the gate's own wrappers (twzrd-x402-gate 0.30.0). */
 export const MAX_DISTINCT_OFFERS = 8;
 export const TOO_MANY_PAYMENT_OPTIONS = "too_many_payment_options";
 
@@ -86,7 +89,10 @@ function requestUrl(input) {
  * Defaults: refuseWashFlagged on, fail-closed (failOpen false).
  * refuseWashUnknown, refuseUnevaluated and refuseUncappedWarn pass through when they are
  * booleans, so the plugin config that opts the tool-call hook out opts this wrap out too.
- * Unset, the gate decides: its TWZRD_REFUSE_* env var, else on (gate 0.29.0 defaults).
+ * Unset, the gate decides: its TWZRD_REFUSE_* env var, else on (gate 0.30.0 defaults).
+ * maxValidityWindowSeconds is the validity-window cap (gate 0.30.0; default 300). resolveConfig
+ * throws a TypeError for a value that is not a positive integer, so a bad option fails when the
+ * wrap is built, not at the first 402.
  */
 export function gateConfigFromPluginOpts(opts = {}) {
   const fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
@@ -101,6 +107,7 @@ export function gateConfigFromPluginOpts(opts = {}) {
     refuseWashUnknown: flag(opts.refuseWashUnknown),
     refuseUnevaluated: flag(opts.refuseUnevaluated),
     refuseUncappedWarn: flag(opts.refuseUncappedWarn),
+    maxValidityWindowSeconds: opts.maxValidityWindowSeconds,
     attribution: {
       integration: "twzrd-preflight",
       runId: opts.runId ?? `preflight-${Date.now().toString(16)}`,
@@ -161,6 +168,14 @@ export function wrapFetchWithTwzrdPreflight(innerFetch, opts = {}) {
       // ASCII base-unit integer: there is no single price/recipient. Refuse regardless of
       // failMode, never resolve by precedence.
       if (f.conflict) refuseAndThrow({ payTo: f.payTo ?? null, url, reason: f.conflict });
+      // Same class as the conflict refusal, and in the gate's order (firstRefusedOffer, 0.30.0):
+      // on any network that is not Solana, an offer whose maxTimeoutSeconds is missing, not a
+      // positive integer, or above the cap is refused before intel, whatever failMode says: the
+      // seller's maxTimeoutSeconds sets how long the signed authorization stays settleable. An
+      // exact EIP-3009 Gateway batch keeps its own 8-day rule and Solana offers are skipped,
+      // inside the gate's check.
+      const windowRefusal = maxValidityWindowRefusal(offer, cfg.maxValidityWindowSeconds);
+      if (windowRefusal) refuseAndThrow({ payTo: f.payTo ?? null, url, reason: windowRefusal });
       const approval = await twzrdApprovePayment(
         {
           resourceUrl: offer.resource ?? url,
@@ -260,7 +275,87 @@ function base64ToUtf8Strict(text) {
   return bytes.toString("utf8");
 }
 
-/** Distinct offer objects, keyed the way the gate keys them (recipient, amount, asset, network, conflict). */
+/**
+ * Deepest nesting, longest array, most values, and most characters of strings and property
+ * names a key part reads before it gives up (twzrd-x402-gate 0.30.0 all-offers).
+ */
+const MAX_KEY_DEPTH = 32;
+const MAX_KEY_ARRAY = 10_000;
+const MAX_KEY_VALUES = 100_000;
+const MAX_KEY_CHARS = 1_000_000;
+let opaqueOffers = 0;
+
+/**
+ * A value as canonical text, or undefined when it is not plain data: what JSON.parse returns,
+ * that is null, booleans, numbers, strings, arrays with no hole and no named property, and
+ * objects whose prototype is Object.prototype or null holding only data properties. Values are
+ * tagged by type, so 60 and "60" differ, and so do 0 and -0; object keys are sorted, so key
+ * order does not split one offer in two. Nothing here calls toJSON or an accessor. A copy of
+ * the gate 0.30.0 `canonical` (all-offers, not a package export).
+ */
+function canonical(value, ancestors, budget) {
+  if (--budget.values < 0) return undefined;
+  if (value === undefined) return "u";
+  if (value === null) return "null";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") return "n:" + (Object.is(value, -0) ? "-0" : String(value));
+  if (typeof value === "string") {
+    budget.chars -= value.length;
+    return budget.chars < 0 ? undefined : "s:" + JSON.stringify(value);
+  }
+  if (typeof value !== "object") return undefined; // a BigInt, a symbol, a function
+  const isArray = Array.isArray(value);
+  const proto = Object.getPrototypeOf(value);
+  if (isArray ? proto !== Array.prototype : proto !== Object.prototype && proto !== null) return undefined;
+  if (ancestors.has(value) || ancestors.size >= MAX_KEY_DEPTH) return undefined; // a cycle, or too deep
+  ancestors.add(value);
+  try {
+    const length = isArray ? value.length : 0;
+    if (length > MAX_KEY_ARRAY) return undefined;
+    const names = Object.getOwnPropertyNames(value);
+    if (names.length > budget.values) return undefined;
+    // A dense array's own names are its indices and "length"; any other name is a named property.
+    if (isArray && names.length !== length + 1) return undefined;
+    const keys = isArray ? Array.from({ length }, (_, i) => String(i)) : names.sort();
+    const parts = [];
+    for (const k of keys) {
+      if (!isArray) {
+        budget.chars -= k.length;
+        if (budget.chars < 0) return undefined;
+      }
+      const d = Object.getOwnPropertyDescriptor(value, k);
+      if (d === undefined) return undefined; // a hole, or a name a Proxy listed and then denied
+      if (!("value" in d)) return undefined; // a getter or a setter
+      const part = canonical(d.value, ancestors, budget);
+      if (part === undefined) return undefined;
+      parts.push(isArray ? part : JSON.stringify(k) + ":" + part);
+    }
+    return isArray ? "[" + parts.join(",") + "]" : "{" + parts.join(",") + "}";
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
+/** One offer field as a key part. A value that is not plain data never matches another entry. */
+function keyPart(value) {
+  let part;
+  try {
+    part = canonical(value, new Set(), { values: MAX_KEY_VALUES, chars: MAX_KEY_CHARS });
+  } catch {
+    part = undefined; // a Proxy trap threw
+  }
+  if (part !== undefined) return part;
+  opaqueOffers += 1;
+  return "opaque:" + opaqueOffers;
+}
+
+/**
+ * Distinct offer objects, keyed the way the gate 0.30.0 keys them: recipient, amount, asset and
+ * conflict, and also scheme, maxTimeoutSeconds, extra and the network as written (0.29.0 keyed
+ * on the first four with the network lower-cased). Two entries that differ only in their window
+ * are two offers, so a 60 s entry the payer passes over cannot stand in for a one-year entry it
+ * signs, and both count toward MAX_DISTINCT_OFFERS.
+ */
 function distinctOffers(accepts) {
   if (!Array.isArray(accepts)) return [];
   const seen = new Set();
@@ -268,13 +363,16 @@ function distinctOffers(accepts) {
   for (const e of accepts) {
     if (e === null || typeof e !== "object" || Array.isArray(e)) continue;
     const f = resolveRequirementFields(e);
-    const key = [
+    const key = JSON.stringify([
       f.payTo ?? String(e.payTo ?? e.pay_to ?? ""),
       f.amount ?? String(e.amount ?? e.maxAmountRequired ?? ""),
       String(e.asset ?? ""),
-      String(e.network ?? "").toLowerCase(),
+      keyPart(e.network),
       f.conflict ?? "",
-    ].join("|");
+      keyPart(e.scheme),
+      keyPart(e.maxTimeoutSeconds),
+      keyPart(e.extra),
+    ]);
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(e);

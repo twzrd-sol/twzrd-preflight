@@ -12,7 +12,7 @@ The runtime plugin is installed from npm:
 
 ```bash
 npm install twzrd-preflight
-# twzrd-x402-gate@^0.29.0
+# twzrd-x402-gate@^0.30.0
 ```
 
 OpenClaw config example:

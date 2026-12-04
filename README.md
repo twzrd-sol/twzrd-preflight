@@ -5,15 +5,67 @@
 > `twzrd-x402-gate`). Its gate pin is not bumped on each gate release; the live, maintained
 > surface is the gate itself (`twzrd-x402-gate` in `twzrd-sol/twzrd-trust`). The plugin was
 > frozen on 2026-10-23 after a 90-day usage review: every call it made to intel fell on its own
-> release and test days, with no external host running it. 0.6.0 moves the gate dependency to
-> `^0.29.0` (see [0.6.0](#060)); 0.5.1 had moved it to `^0.20.2`. The 402 wrap runs the steps
+> release and test days, with no external host running it. 0.7.0 moves the gate dependency to
+> `^0.30.0` (see [0.7.0](#070)); 0.6.0 had moved it to `^0.29.0`. The 402 wrap runs the steps
 > of the gate's own wrapper (a copy: some of the gate's readers are not exports), with this
 > plugin's defaults: fail-closed and `refuseWashFlagged` on. The hook copies the gate's
 > readiness and wash rules, with the differences listed under [Gate rules](#gate-rules), and
 > agrees with the gate on all 17 shared guard vectors.
 
-OpenClaw plugin **0.6.0**: install = intercept. Depends on **`twzrd-x402-gate@^0.29.0`**
-(0.29.0 or a later 0.29.x patch).
+OpenClaw plugin **0.7.0**: install = intercept. Depends on **`twzrd-x402-gate@^0.30.0`**
+(0.30.0 or a later 0.30.x patch).
+
+## 0.7.0
+
+0.7.0 moves the gate dependency from `^0.29.0` to `^0.30.0`. Gate 0.30.0 turns allows into
+refusals on the path the 402 wrap runs, so this is a minor release.
+
+What the 402 wrap (`wrapFetchWithTwzrdPreflight`, `installTwzrdFetchWrap`) newly refuses, before
+intel is asked and whatever `failMode` says:
+
+- `max_validity_window_refused`: on any network that is not Solana, an offer whose
+  `maxTimeoutSeconds` is missing, zero, negative, not a whole number, not a number, or above the
+  cap. An offer's `maxTimeoutSeconds` sets how long the authorization the payer signs stays
+  settleable, so the seller chose that window. The cap is 300 seconds by default. The new wrap
+  option `maxValidityWindowSeconds` sets it; a value that is not a positive integer throws when
+  the wrap is built, and a malformed window refuses whatever the option says. Solana is the gate's
+  exact list (`solana`, `solana-devnet`, `solana-mainnet`, `solana-testnet`,
+  `solana-mainnet-beta`, `solana:mainnet`, `solana:devnet`, and `solana:` followed by the
+  mainnet, devnet or testnet reference). A look-alike such as `solana-evil`, a bare `devnet`, an
+  empty network or no network is capped. A Circle Gateway batching offer keeps its 8-day rule
+  (`gateway_timeout_refused`, 0.6.0) only when its scheme is `exact` and it signs EIP-3009
+  (`extra.assetTransferMethod` absent or `eip3009`); a Gateway-named offer that asks for Permit2 is
+  capped like any other. The check is the gate's exported `maxValidityWindowRefusal`, run in the
+  order of the gate's own wrapper: after the field conflicts, before intel.
+- Two `accepts` entries now count as one offer only when `scheme`, `maxTimeoutSeconds`, `extra`
+  and the network as written agree, as well as recipient, amount and asset. Before, a 60 s entry
+  and a one-year entry that differed only in their window counted as one, and only the first was
+  checked. Such variants also count separately toward the eight-offer limit: a 402 that lists five
+  offers with two windows each shows ten and is refused `too_many_payment_options`. The gate's
+  offer key is not a package export, so the wrap mirrors it: values are compared as plain data,
+  key order inside `extra` does not split one offer in two, and an `extra` that is not plain data
+  (a class instance, a getter, a `toJSON` method, a cycle, or one too large to read) never counts
+  as the same offer as another entry.
+
+A host that pays EVM sellers whose 402s carry no `maxTimeoutSeconds`, or a window above 300 s, is
+refused after the upgrade. Raise `maxValidityWindowSeconds` only for windows you knowingly accept.
+
+Tests T27k and T27l cover each item. The T27k refusal tests fail on 0.6.0, which hands those
+offers on, and the T27l counting test fails with the 0.6.0 offer key. Three T27g cases, T27h and
+T29 now give their EVM offers a 60 s window, so each still reaches the refusal it tests.
+
+The tool-call hook's decisions do not change. It gates a call that names a seller and a price and
+never sees an offer's `maxTimeoutSeconds`, so the window cap does not apply to it: a payment tool
+that signs from a 402 belongs behind the 402 wrap or one of the gate's guarded entries.
+`fetchMerchantCard`, `applyWashFlaggedPolicy` and the four rules the hook copies are unchanged
+from 0.29.0 to 0.30.0 (their built files are identical). It still agrees with the gate on all 17
+shared guard vectors; the vendored fixture is unchanged.
+
+The other gate 0.30.0 changes do not change what this plugin decides: the same cap in
+`createGuardedX402Fetch`, `createBuyerFetch`, `safeFetch`, `withTwzrdGuard`,
+`createTwzrdPayingFetch`, `createTwzrdPolicyFetch`, the official-client, pay-kit and x402-solana
+hooks, the MCP hook, the wash seat and `twzrd-x402-gate/cloudflare-base`, and spend-ledger
+accounting. This plugin calls none of them.
 
 ## 0.6.0
 
@@ -205,11 +257,12 @@ and T29).
 
 `wrapFetchWithTwzrdPreflight` runs TWZRD preflight + merchant_card **wash refuse**
 on every HTTP **402** before a signer can attach payment. Defaults: **enforce**,
-**fail-closed**, **refuseWashFlagged on**, and gate 0.29.0's `refuseWashUnknown`,
-`refuseUncappedWarn` and `refuseUnevaluated` on. Shadow / fail-open / each opt-out are opt-in.
+**fail-closed**, **refuseWashFlagged on**, gate 0.29.0's `refuseWashUnknown`,
+`refuseUncappedWarn` and `refuseUnevaluated` on, and gate 0.30.0's 300 s validity-window cap
+(`maxValidityWindowSeconds`). Shadow / fail-open / each opt-out are opt-in.
 
 Since 0.4.0 it reads a 402 the way the payer does and checks every offer the payer
-could pick, matching the gate's own wrapper (`twzrd-x402-gate@0.29.0`):
+could pick, matching the gate's own wrapper (`twzrd-x402-gate@0.30.0`):
 
 - x402 v2 requirements are read from the `PAYMENT-REQUIRED` header (base64 JSON)
   before the body. An undecodable header is refused. 0.3.0 refused every
@@ -284,7 +337,7 @@ Each piece below works alone. Plugged into the hosted checks, they form one pre-
 
 ```bash
 npm install twzrd-preflight
-# depends on twzrd-x402-gate@^0.29.0
+# depends on twzrd-x402-gate@^0.30.0
 ```
 
 Register in your OpenClaw config:
@@ -329,8 +382,10 @@ proof, not an EXTERNAL_RUN. No invented ALLOW txs.
 `wrapFetchWithTwzrdPreflight(fetch, opts)` takes `endpoint`, `failMode`, `refuseWashFlagged`,
 `refuseWashUnknown`, `refuseUncappedWarn` and `refuseUnevaluated` as well. Unset, the last three
 follow the gate's `TWZRD_REFUSE_WASH_UNKNOWN`, `TWZRD_REFUSE_UNCAPPED_WARN` and
-`TWZRD_REFUSE_UNEVALUATED`, and they are on when those are unset. The plugin JSON config drives
-the hook only.
+`TWZRD_REFUSE_UNEVALUATED`, and they are on when those are unset. It also takes
+`maxValidityWindowSeconds` (0.7.0): the longest `maxTimeoutSeconds` it lets through on a network
+that is not Solana, 300 by default; a value that is not a positive integer throws when the wrap is
+built. The plugin JSON config drives the hook only.
 
 `createGate(config, logger)` also takes `onDecision`, a function, which is not plugin JSON
 config. The hook calls it once for every outcome intel decided (not for the local allow, deny
@@ -419,7 +474,7 @@ Built-in coverage: AgentCash MCP tools + exec/curl x402 payments. For other paym
 
 ## Gate rules
 
-The tool-call hook's rules copy `twzrd-x402-gate` 0.29.0 (`evaluateReadinessCard` and the
+The tool-call hook's rules copy `twzrd-x402-gate` 0.30.0 (`evaluateReadinessCard` and the
 merchant-card wash check), with the gate's reason strings. They run in the gate's order:
 
 | Refuses | Reason | Opt-out |
@@ -481,7 +536,7 @@ T10e) run on 24 only, because openclaw needs Node >=24.16.
 `onDecision`, which must fire exactly once and match what the hook did.
 
 Verified against OpenClaw **2026.7.1-2** (`openclaw.build.openclawVersion` + T10c).
-Gate dependency: `twzrd-x402-gate@^0.29.0`; the tests run on 0.29.0, the locked version. Refuse-bin spawn without `@x402/*` peers is a
+Gate dependency: `twzrd-x402-gate@^0.30.0`; the tests run on 0.30.0, the locked version. Refuse-bin spawn without `@x402/*` peers is a
 missing-peer fail (exit 2), not a live dogfood EXTERNAL_RUN.
 
 ## CLI
