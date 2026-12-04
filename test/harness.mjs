@@ -28,6 +28,8 @@ import plugin from "../index.js";
 import {
   CLIENT_VERSION as GATE_CLIENT_VERSION,
   createTwzrdBeforePaymentHook,
+  DEFAULT_MAX_VALIDITY_WINDOW_SECONDS,
+  maxValidityWindowRefusal,
 } from "twzrd-x402-gate";
 
 /** Concatenate every .d.ts under a dir (one level deep is enough for openclaw/dist). */
@@ -459,9 +461,9 @@ await t("T12 factory defaults are enforce + fail-closed + wash refuse", async ()
   const pluginManifest = JSON.parse(
     await readFile(new URL("../openclaw.plugin.json", import.meta.url), "utf8"),
   );
-  assert(pkg.version === "0.6.0", `package.json version ${pkg.version}`);
-  assert(pluginManifest.version === "0.6.0", `plugin manifest version ${pluginManifest.version}`);
-  assert(pkg.dependencies?.["twzrd-x402-gate"] === "^0.29.0", `gate dependency ${pkg.dependencies?.["twzrd-x402-gate"]}`);
+  assert(pkg.version === "0.7.0", `package.json version ${pkg.version}`);
+  assert(pluginManifest.version === "0.7.0", `plugin manifest version ${pluginManifest.version}`);
+  assert(pkg.dependencies?.["twzrd-x402-gate"] === "^0.30.0", `gate dependency ${pkg.dependencies?.["twzrd-x402-gate"]}`);
   assert(pluginManifest.configSchema.properties.mode.default === "enforce", "manifest mode default");
   assert(
     pluginManifest.configSchema.properties.failMode.default === "closed",
@@ -621,18 +623,21 @@ function makeWashIntelFetch(counter) {
   };
 }
 
-await t("T17 gate dependency is ^0.29.0, the installed gate satisfies it + 0.29.0 APIs export", async () => {
+await t("T17 gate dependency is ^0.30.0, the installed gate satisfies it + 0.30.0 APIs export", async () => {
   const dir = path.join(fileURLToPath(new URL("../", import.meta.url)), "node_modules", "twzrd-x402-gate");
   const gatePkg = JSON.parse(await readFile(path.join(dir, "package.json"), "utf8"));
   const selfPkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
   const range = selfPkg.dependencies?.["twzrd-x402-gate"];
-  assert(range === "^0.29.0", `gate dependency range ${range}`);
-  // ^0.29.0 on a 0.x version is >=0.29.0 <0.30.0. A gate below 0.29.0 lacks refusals the
-  // README 0.6.0 section lists (T27e to T27j).
-  const patch = /^0\.29\.(\d+)$/.exec(gatePkg.version);
-  assert(patch !== null, `installed gate ${gatePkg.version} is outside ^0.29.0`);
+  assert(range === "^0.30.0", `gate dependency range ${range}`);
+  // ^0.30.0 on a 0.x version is >=0.30.0 <0.31.0. A gate below 0.30.0 lacks the validity-window
+  // cap and the offer key the README 0.7.0 section lists (T27k, T27l), and below 0.29.0 the
+  // refusals of the 0.6.0 section (T27e to T27j).
+  const patch = /^0\.30\.(\d+)$/.exec(gatePkg.version);
+  assert(patch !== null, `installed gate ${gatePkg.version} is outside ^0.30.0`);
   assert(GATE_CLIENT_VERSION === gatePkg.version, `CLIENT_VERSION ${GATE_CLIENT_VERSION} vs installed ${gatePkg.version}`);
   assert(typeof createTwzrdBeforePaymentHook === "function", "createTwzrdBeforePaymentHook export");
+  assert(typeof maxValidityWindowRefusal === "function", "maxValidityWindowRefusal export (0.30.0)");
+  assert(DEFAULT_MAX_VALIDITY_WINDOW_SECONDS === 300, `default window cap ${DEFAULT_MAX_VALIDITY_WINDOW_SECONDS}`);
   assert(
     typeof gatePkg.bin?.["twzrd-gate-eval-refuse"] === "string",
     "refuse binary declared in gate package.json",
@@ -641,7 +646,7 @@ await t("T17 gate dependency is ^0.29.0, the installed gate satisfies it + 0.29.
   const wrapCode = wrapRaw.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
   assert(
     !/\bpaymentRequiredFromResponse\b/.test(wrapCode),
-    "wrap-fetch must not import paymentRequiredFromResponse (not a 0.29.0 package export)",
+    "wrap-fetch must not import paymentRequiredFromResponse (not a 0.30.0 package export)",
   );
 });
 
@@ -1009,9 +1014,10 @@ for (const [label, extra, reason] of [
     { network: "eip155:8453", payTo: EVM_PAYTO, asset: BASE_USDC, extra: { name: "GatewayWalletBatched", verifyingContract: "0x77777777dcc4d5a8b6e418fd04d8997ef11000ee", version: "3" } },
     "gateway_version_refused",
   ],
-  ["non-canonical eip155 id", { network: "eip155:08453", payTo: EVM_PAYTO, asset: BASE_USDC }, "network_malformed"],
-  ["unscored network, asset not in the USDC table", { network: "eip155:5042", payTo: EVM_PAYTO, asset: EVM_PAYTO }, "twzrd_non_usdc_asset"],
-  ["unscored network over the 0.10 ceiling", { network: "eip155:5042", payTo: EVM_PAYTO, asset: ARC_USDC, amount: "200000" }, "twzrd_over_unscored_cap_0.2_gt_0.1"],
+  // A window within the 300 s cap (gate 0.30.0), so each case reaches the refusal it tests.
+  ["non-canonical eip155 id", { network: "eip155:08453", payTo: EVM_PAYTO, asset: BASE_USDC, maxTimeoutSeconds: 60 }, "network_malformed"],
+  ["unscored network, asset not in the USDC table", { network: "eip155:5042", payTo: EVM_PAYTO, asset: EVM_PAYTO, maxTimeoutSeconds: 60 }, "twzrd_non_usdc_asset"],
+  ["unscored network over the 0.10 ceiling", { network: "eip155:5042", payTo: EVM_PAYTO, asset: ARC_USDC, amount: "200000", maxTimeoutSeconds: 60 }, "twzrd_over_unscored_cap_0.2_gt_0.1"],
 ]) {
   await t(`T27g ${label} → ${reason} before intel`, async () => {
     const counter = { intel: 0, preflightSellers: [] };
@@ -1035,7 +1041,7 @@ function makeUnscoredCardOutage(counter) {
     throw new Error(`unexpected ${init?.method} ${url}`);
   };
 }
-const ARC_OFFER = offer(EVM_PAYTO, { network: "eip155:5042", asset: ARC_USDC, amount: "50000" });
+const ARC_OFFER = offer(EVM_PAYTO, { network: "eip155:5042", asset: ARC_USDC, amount: "50000", maxTimeoutSeconds: 60 });
 
 await t("T27h Arc USDC under the ceiling, merchant card down → twzrd_card_unreachable_fail_closed (fail-closed default)", async () => {
   const counter = { card: 0, other: 0 };
@@ -1050,6 +1056,282 @@ await t("T27h failMode open keeps the observe allow on the same outage", async (
   const { resp, err } = await runGated(header402([ARC_OFFER]), counter, { fetch: makeUnscoredCardOutage(counter), failMode: "open" });
   assert(err === null, `fail-open must pass, got ${err?.message}`);
   assert(resp?.status === 402, `402 returned to the payer, got ${resp?.status}`);
+});
+
+// ---- gate 0.30.0: the validity-window cap, before intel, on every network that is not Solana ----
+const EVM_OFFER = (extra = {}) => offer(EVM_PAYTO, { network: "eip155:5042", asset: ARC_USDC, amount: "50000", ...extra });
+const YEAR = 365 * 24 * 3600;
+for (const [label, window] of [
+  ["missing", undefined],
+  ["zero", 0],
+  ["negative", -1],
+  ["a fraction", 60.5],
+  ["a numeric string", "60"],
+  ["infinite", Infinity],
+  ["one second over the 300 s default", 301],
+  ["one year", YEAR],
+]) {
+  await t(`T27k maxTimeoutSeconds ${label} on an EVM offer → max_validity_window_refused before intel, failMode open included`, async () => {
+    const counter = { intel: 0, preflightSellers: [] };
+    const o = EVM_OFFER({ maxTimeoutSeconds: window });
+    if (window === undefined) delete o.maxTimeoutSeconds;
+    const { err } = await runGated(header402([o]), counter, { failMode: "open" });
+    assert(err instanceof TwzrdPaymentBlockedError, `expected block, got ${err}`);
+    assert(err.message.includes("max_validity_window_refused"), `reason: ${err.message}`);
+    assert(err.refuse?.twzrd_reason === "max_validity_window_refused", `record ${JSON.stringify(err.refuse)}`);
+    assert(counter.intel === 0, `intel must not be called, got ${counter.intel}`);
+  });
+}
+
+await t("T27k a Solana look-alike network is capped; the listed Solana networks are not", async () => {
+  for (const network of ["solana-evil", "solana:attacker", "devnet", ""]) {
+    const counter = { intel: 0, preflightSellers: [] };
+    const { err } = await runGated(header402([offer(CLEAN_PAYTO, { network })]), counter, { failMode: "open" });
+    assert(err?.message?.includes("max_validity_window_refused"), `${JSON.stringify(network)}: ${err?.message}`);
+    assert(counter.intel === 0, `${network}: intel must not be called, got ${counter.intel}`);
+  }
+  for (const network of ["solana", "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp"]) {
+    const counter = { intel: 0, preflightSellers: [] };
+    const { err } = await runGated(header402([offer(CLEAN_PAYTO, { network })]), counter);
+    assert(err === null, `${network} with no window must pass, got ${err?.message}`);
+    assert(counter.preflightSellers.includes(CLEAN_PAYTO), `${network}: intel saw ${JSON.stringify(counter.preflightSellers)}`);
+  }
+});
+
+await t("T27k a window at the cap reaches intel; maxValidityWindowSeconds raises the cap, and a malformed window refuses whatever it says", async () => {
+  const outage = (counter) => ({ fetch: makeUnscoredCardOutage(counter), failMode: "open" });
+  let counter = { card: 0, other: 0 };
+  let r = await runGated(header402([EVM_OFFER({ maxTimeoutSeconds: 300 })]), counter, outage(counter));
+  assert(r.err === null && counter.card >= 1, `300 s must reach the card, got ${r.err?.message} card ${counter.card}`);
+  counter = { card: 0, other: 0 };
+  r = await runGated(header402([EVM_OFFER({ maxTimeoutSeconds: 3600 })]), counter, outage(counter));
+  assert(r.err?.message?.includes("max_validity_window_refused") && counter.card === 0, `3600 s at the default: ${r.err?.message}`);
+  counter = { card: 0, other: 0 };
+  r = await runGated(header402([EVM_OFFER({ maxTimeoutSeconds: 3600 })]), counter, { ...outage(counter), maxValidityWindowSeconds: 3600 });
+  assert(r.err === null && counter.card >= 1, `3600 s under a 3600 s cap must pass, got ${r.err?.message}`);
+  counter = { card: 0, other: 0 };
+  r = await runGated(header402([EVM_OFFER({ maxTimeoutSeconds: "60" })]), counter, { ...outage(counter), maxValidityWindowSeconds: 86400 });
+  assert(r.err?.message?.includes("max_validity_window_refused") && counter.card === 0, `"60" under a raised cap: ${r.err?.message}`);
+});
+
+await t("T27k maxValidityWindowSeconds that is not a positive integer throws when the wrap is built", async () => {
+  for (const bad of [0, -300, 1.5, "300", NaN, Infinity, null]) {
+    let threw = null;
+    try {
+      wrapFetchWithTwzrdPreflight(async () => new Response(null, { status: 200 }), { fetch: async () => { throw new Error("no intel"); }, maxValidityWindowSeconds: bad });
+    } catch (err) {
+      threw = err;
+    }
+    assert(threw instanceof TypeError, `${String(bad)}: expected a TypeError at construction, got ${threw}`);
+  }
+});
+
+await t("T27k a Gateway batching offer keeps its 8-day rule only for exact EIP-3009; a Permit2 one is capped", async () => {
+  const gateway = (extra) => offer(EVM_PAYTO, {
+    network: "eip155:8453",
+    asset: BASE_USDC,
+    maxTimeoutSeconds: 3 * 24 * 3600,
+    extra: { name: "GatewayWalletBatched", verifyingContract: "0x77777777dcc4d5a8b6e418fd04d8997ef11000ee", version: "1", ...extra },
+  });
+  let counter = { intel: 0, preflightSellers: [] };
+  let r = await runGated(header402([gateway({})]), counter);
+  assert(!String(r.err?.message ?? "").includes("max_validity_window_refused") && counter.intel >= 1, `EIP-3009 Gateway, 3 days: ${r.err?.message} intel ${counter.intel}`);
+  counter = { intel: 0, preflightSellers: [] };
+  r = await runGated(header402([gateway({ assetTransferMethod: "permit2" })]), counter, { failMode: "open" });
+  assert(r.err?.message?.includes("max_validity_window_refused") && counter.intel === 0, `Permit2 Gateway, 3 days: ${r.err?.message} intel ${counter.intel}`);
+});
+
+// ---- gate 0.30.0: two accepts entries are one offer only when scheme, window, extra and network as written agree ----
+await t("T27l a 60 s entry does not stand in for a one-year sibling that differs only in its window", async () => {
+  const counter = { intel: 0, preflightSellers: [] };
+  const short = EVM_OFFER({ maxTimeoutSeconds: 60 });
+  const long = EVM_OFFER({ maxTimeoutSeconds: YEAR });
+  const { err } = await runGated(header402([short, long]), counter, { fetch: makeUnscoredCardOutage({ card: 0, other: 0 }), failMode: "open" });
+  assert(err?.message?.includes("max_validity_window_refused"), `expected the one-year entry refused, got ${err?.message}`);
+});
+
+await t("T27l entries that differ only in window or extra count separately toward the 8-offer limit", async () => {
+  // Five offers, each listed with two windows: ten distinct entries (gate 0.29.0 counted five).
+  const counter = { intel: 0, preflightSellers: [] };
+  const ten = [];
+  for (let i = 0; i < 5; i++) for (const w of [60, 120]) ten.push(offer(CLEAN_PAYTO, { amount: String(1000 + i), maxTimeoutSeconds: w }));
+  let r = await runGated(header402(ten), counter);
+  assert(r.err?.message?.includes("too_many_payment_options") && counter.intel === 0, `windows: ${r.err?.message} intel ${counter.intel}`);
+  const flows = Array.from({ length: 9 }, (_, i) => offer(CLEAN_PAYTO, { extra: { paymentFlow: `flow-${i}` } }));
+  r = await runGated(header402(flows), counter);
+  assert(r.err?.message?.includes("too_many_payment_options") && counter.intel === 0, `extra: ${r.err?.message} intel ${counter.intel}`);
+});
+
+await t("T27l a sibling that differs only in scheme is checked on its own", async () => {
+  // A Gateway batch keeps its 8-day rule only under the scheme spelled exactly "exact". Keyed
+  // without the scheme, the "EXACT" sibling (three days, capped) was one offer with the first.
+  const gateway = (scheme) => offer(EVM_PAYTO, {
+    scheme,
+    network: "eip155:8453",
+    asset: BASE_USDC,
+    maxTimeoutSeconds: 3 * 24 * 3600,
+    extra: { name: "GatewayWalletBatched", verifyingContract: "0x77777777dcc4d5a8b6e418fd04d8997ef11000ee", version: "1" },
+  });
+  const counter = { intel: 0, preflightSellers: [] };
+  const { err } = await runGated(header402([gateway("exact"), gateway("EXACT")]), counter, { failMode: "open" });
+  assert(err?.message?.includes("max_validity_window_refused"), `expected the "EXACT" sibling capped, got ${err?.message}`);
+});
+
+await t("T27l the network is keyed as written: a sibling whose Solana reference differs only in case is capped", async () => {
+  // Lower-cased, the two networks are one key (0.29.0), so only the exempt mainnet entry was read.
+  const counter = { intel: 0, preflightSellers: [] };
+  const upper = offer(CLEAN_PAYTO, { network: "solana:5EYKT4USFV8P8NJDTREPY1VZQKQZKVDP" });
+  const { err } = await runGated(header402([offer(CLEAN_PAYTO), upper]), counter, { failMode: "open" });
+  assert(err?.message?.includes("max_validity_window_refused"), `expected the upper-case reference capped, got ${err?.message}`);
+  const five = [];
+  for (let i = 0; i < 5; i++) for (const network of ["eip155:8453", "EIP155:8453"]) five.push(offer(EVM_PAYTO, { network, asset: BASE_USDC, amount: String(1000 + i), maxTimeoutSeconds: 60 }));
+  const r = await runGated(header402(five), counter);
+  assert(r.err?.message?.includes("too_many_payment_options"), `network case: ${r.err?.message}`);
+});
+
+await t("T27l 60 and \"60\", and 0 and -0, are different windows for the 8-offer limit", async () => {
+  const counter = { intel: 0, preflightSellers: [] };
+  const typed = [];
+  for (let i = 0; i < 5; i++) for (const w of [60, "60"]) typed.push(offer(CLEAN_PAYTO, { amount: String(1000 + i), maxTimeoutSeconds: w }));
+  let r = await runGated(header402(typed), counter);
+  assert(r.err?.message?.includes("too_many_payment_options") && counter.intel === 0, `60 vs "60": ${r.err?.message}`);
+  // JSON.stringify writes -0 as 0, so the header text is written by hand; JSON.parse keeps -0.
+  const entries = [];
+  for (let i = 0; i < 5; i++) for (const w of ["0", "-0"]) entries.push(JSON.stringify(offer(CLEAN_PAYTO, { amount: String(1000 + i) })).replace(/}$/, `,"maxTimeoutSeconds":${w}}`));
+  const text = `{"x402Version":2,"accepts":[${entries.join(",")}]}`;
+  r = await runGated(header402([], Buffer.from(text).toString("base64")), counter);
+  assert(r.err?.message?.includes("too_many_payment_options") && counter.intel === 0, `0 vs -0: ${r.err?.message}`);
+});
+
+await t("T27l key order inside extra does not split one offer", async () => {
+  // Nine spellings of one extra, keys in different orders: one offer, so not too_many.
+  const keys = ["a", "b", "c", "d"];
+  const orders = [];
+  const permute = (rest, acc) => {
+    if (rest.length === 0) return void orders.push(acc);
+    for (const k of rest) permute(rest.filter((x) => x !== k), [...acc, k]);
+  };
+  permute(keys, []);
+  const entries = orders.slice(0, 9).map((order) => offer(CLEAN_PAYTO, { extra: Object.fromEntries(order.map((k) => [k, k.charCodeAt(0)])) }));
+  assert(new Set(entries.map((e) => JSON.stringify(e.extra))).size === 9, "nine distinct JSON spellings");
+  const counter = { intel: 0, preflightSellers: [] };
+  const { err } = await runGated(header402(entries), counter);
+  assert(err === null, `one offer in nine spellings must pass, got ${err?.message}`);
+  assert(counter.preflightSellers.length === 1, `one approval expected, intel saw ${JSON.stringify(counter.preflightSellers)}`);
+});
+
+// ---- the offer key's fallback, conflict column, bounds and plain-data checks (0.7.0 review) ----
+/** 402 carrying `accepts` in a JSON body only (no PAYMENT-REQUIRED header). */
+function body402(accepts) {
+  return async () =>
+    new Response(JSON.stringify({ x402Version: 2, accepts }), {
+      status: 402,
+      headers: { "content-type": "application/json" },
+    });
+}
+
+/**
+ * A Response-like 402 whose json() hands back `accepts` as built, not parsed from text. A 402
+ * parsed from text is always plain data; a fetch that returns objects like this reaches the key's
+ * other checks.
+ */
+function like402(accepts) {
+  return async () => ({
+    status: 402,
+    headers: new Headers(),
+    clone: () => ({ json: async () => ({ x402Version: 2, accepts }) }),
+  });
+}
+
+/** k nested objects, the outermost being `extra` itself. */
+const nest = (k) => (k <= 1 ? { leaf: 1 } : { d: nest(k - 1) });
+
+/** Approvals a 402 listing `entries` gets: one per distinct offer. The 402 must pass. */
+async function approvalsFor(entries, make = body402) {
+  const counter = { intel: 0, preflightSellers: [] };
+  const { err } = await runGated(make(entries), counter);
+  assert(err === null, `expected a pass, got ${err?.message}`);
+  return counter.preflightSellers.length;
+}
+
+await t("T27l an extra too deep to key matches nothing: a Permit2 Gateway sibling behind an EIP-3009 one is still capped", async () => {
+  // Both extras are 33 objects deep, so neither keys as plain data. Were every such extra keyed to
+  // one shared fallback, the Permit2 sibling (three days, capped) would be one offer with the first.
+  const gateway = (extra) => offer(EVM_PAYTO, {
+    network: "eip155:8453",
+    asset: BASE_USDC,
+    maxTimeoutSeconds: 3 * 24 * 3600,
+    extra: { name: "GatewayWalletBatched", verifyingContract: "0x77777777dcc4d5a8b6e418fd04d8997ef11000ee", version: "1", deep: nest(32), ...extra },
+  });
+  const counter = { intel: 0, preflightSellers: [] };
+  const { err } = await runGated(header402([gateway({}), gateway({ assetTransferMethod: "permit2" })]), counter, { failMode: "open" });
+  assert(err?.message?.includes("max_validity_window_refused"), `expected the Permit2 sibling capped, got ${err?.message}`);
+  assert(counter.preflightSellers.length === 1, `the EIP-3009 entry is approved first: ${JSON.stringify(counter.preflightSellers)}`);
+});
+
+await t("T27l a sibling that only adds a conflicting pay_to or maxAmountRequired is its own offer, and is refused", async () => {
+  // Its recipient and amount key the same as the clean entry's, so only the conflict column keeps
+  // it apart; without it the sibling was one offer with the clean entry and never read.
+  for (const [extra, reason] of [
+    [{ pay_to: DIRTY_PAYTO }, "payto_field_conflict"],
+    [{ maxAmountRequired: "5000000" }, "amount_field_conflict"],
+  ]) {
+    const counter = { intel: 0, preflightSellers: [] };
+    const { err } = await runGated(header402([offer(CLEAN_PAYTO), offer(CLEAN_PAYTO, extra)]), counter, { failMode: "open" });
+    assert(err?.message?.includes(reason), `${reason}: got ${err?.message}`);
+  }
+});
+
+await t("T27l the key's bounds: up to 32 levels, a 10,000-entry array, 100,000 values and 1,000,000 characters an extra keys as plain data; one past, two copies never match", async () => {
+  const flat = (n) => Object.fromEntries(Array.from({ length: n }, (_, i) => ["k" + i, 0]));
+  for (const [label, under, over] of [
+    ["depth", () => nest(32), () => nest(33)],
+    ["array length", () => ({ list: Array(10_000).fill(0) }), () => ({ list: Array(10_001).fill(0) })],
+    ["values", () => flat(99_999), () => flat(100_000)], // the extra itself is one value
+    ["string characters", () => ({ n: "x".repeat(999_999) }), () => ({ n: "x".repeat(1_000_000) })], // "n" is one
+    ["property-name characters", () => ({ ["k".repeat(1_000_000)]: 1 }), () => ({ ["k".repeat(1_000_001)]: 1 })],
+  ]) {
+    const at = await approvalsFor([offer(CLEAN_PAYTO, { extra: under() }), offer(CLEAN_PAYTO, { extra: under() })]);
+    assert(at === 1, `${label}: at the bound two copies are one offer, got ${at} approvals`);
+    const past = await approvalsFor([offer(CLEAN_PAYTO, { extra: over() }), offer(CLEAN_PAYTO, { extra: over() })]);
+    assert(past === 2, `${label}: one past the bound two copies never match, got ${past} approvals`);
+  }
+  // Depth counts ancestors, not siblings: forty sibling objects three levels down still key as one offer.
+  const siblings = () => ({ a: { b: Object.fromEntries(Array.from({ length: 40 }, (_, i) => ["s" + i, { v: i }])) } });
+  const wide = await approvalsFor(Array.from({ length: 9 }, () => offer(CLEAN_PAYTO, { extra: siblings() })));
+  assert(wide === 1, `nine copies of an extra with forty sibling objects are one offer, got ${wide} approvals`);
+  const counter = { intel: 0, preflightSellers: [] };
+  const { err } = await runGated(body402(Array.from({ length: 9 }, () => offer(CLEAN_PAYTO, { extra: nest(33) }))), counter);
+  assert(err?.message?.includes("too_many_payment_options") && counter.intel === 0, `nine copies past the depth bound: ${err?.message}`);
+});
+
+await t("T27l an extra that is not plain data matches nothing; a null-prototype one still matches and a non-enumerable field counts (Response-like json())", async () => {
+  class Extra {
+    name = "USD Coin";
+  }
+  const opaque = [
+    ["getter", () => Object.defineProperty({ name: "USD Coin" }, "assetTransferMethod", { get: () => "permit2", enumerable: true })],
+    ["class instance", () => new Extra()],
+    ["toJSON method", () => ({ name: "USD Coin", toJSON: () => ({ name: "USD Coin" }) })],
+    ["array with a hole", () => ({ list: [1, , 3] })],
+    ["array with a named property", () => ({ list: Object.assign([1, 2, 3], { assetTransferMethod: "permit2" }) })],
+    ["cycle", () => { const e = { name: "USD Coin" }; e.self = e; return e; }],
+    ["BigInt", () => ({ amount: 10n })],
+    ["Proxy whose ownKeys trap throws", () => new Proxy({ name: "USD Coin" }, { ownKeys() { throw new Error("trap"); } })],
+  ];
+  for (const [label, extraOf] of opaque) {
+    const n = await approvalsFor([offer(CLEAN_PAYTO, { extra: extraOf() }), offer(CLEAN_PAYTO, { extra: extraOf() })], like402);
+    assert(n === 2, `${label}: two copies must never match, got ${n} approvals`);
+  }
+  const plain = () => ({ name: "USD Coin" });
+  const bare = Object.assign(Object.create(null), plain());
+  let n = await approvalsFor([offer(CLEAN_PAYTO, { extra: plain() }), offer(CLEAN_PAYTO, { extra: bare })], like402);
+  assert(n === 1, `a null-prototype extra is plain data, got ${n} approvals`);
+  const hidden = Object.defineProperty(plain(), "assetTransferMethod", { value: "permit2", enumerable: false });
+  n = await approvalsFor([offer(CLEAN_PAYTO, { extra: plain() }), offer(CLEAN_PAYTO, { extra: hidden })], like402);
+  assert(n === 2, `a non-enumerable field counts, got ${n} approvals`);
+  n = await approvalsFor([offer(CLEAN_PAYTO, { extra: { list: [1, undefined, 3] } }), offer(CLEAN_PAYTO, { extra: { list: [1, undefined, 3] } })], like402);
+  assert(n === 1, `a dense array holding undefined keys as one offer, got ${n} approvals`);
 });
 
 // ---- gate 0.28.0: Intel's spend ceiling binds an approved USDC offer (the gate's wrapper) ----
@@ -1194,7 +1476,7 @@ await t("T28 bare \"USDC\" symbol is not a mint → twzrd_non_usdc_asset before 
 
 await t("T29 clean offer + sibling with no recipient → refused whole", async () => {
   const counter = { intel: 0, preflightSellers: [] };
-  const noRecipient = offer(undefined, { network: "eip155:8453", amount: "20000" });
+  const noRecipient = offer(undefined, { network: "eip155:8453", amount: "20000", maxTimeoutSeconds: 60 });
   delete noRecipient.payTo;
   const { err } = await runGated(header402([offer(CLEAN_PAYTO), noRecipient]), counter, { failMode: "open" });
   assert(err instanceof TwzrdPaymentBlockedError, `expected block, got ${err}`);
