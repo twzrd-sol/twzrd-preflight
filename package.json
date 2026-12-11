@@ -20,6 +20,7 @@
   },
   "files": [
     "index.js",
+    "tls-groups.js",
     "wrap-fetch.js",
     "cli.js",
     "openclaw.plugin.json",
@@ -29,7 +30,7 @@
     "twzrd-x402-gate": "^0.30.0"
   },
   "scripts": {
-    "test": "node test/harness.mjs && node --test test/guard-vectors.test.mjs"
+    "test": "node test/harness.mjs && node --test test/guard-vectors.test.mjs test/tls-groups.test.mjs"
   },
   "keywords": [
     "openclaw",
