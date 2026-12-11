@@ -23,6 +23,7 @@
  */
 
 import { readFileSync } from "fs";
+import "./tls-groups.js";
 import { applyWashFlaggedPolicy, fetchMerchantCard } from "twzrd-x402-gate";
 import {
   buildRefuse,
